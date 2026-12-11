@@ -32,6 +32,7 @@ class Element {
   get files(): File[] { return this.selectedFiles; }
   set files(value: File[]) { this.selectedFiles = value; this.assignments++; }
   get isConnected(): boolean { return this.tagName === '#document' || (this.parentElement?.isConnected ?? false); }
+  getClientRects(): Array<object> { return this.isConnected ? [{}] : []; }
   get nextElementSibling(): Element | null {
     const siblings = this.parentElement?.children ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
@@ -51,6 +52,8 @@ class Element {
   private matches(selector: string): boolean {
     const tag = selector.match(/^[\w-]+/)?.[0];
     if (tag && this.tagName !== tag.toUpperCase()) return false;
+    const className = selector.match(/^\.([\w-]+)/)?.[1];
+    if (className && !this.attributes.class?.split(/\s+/).includes(className)) return false;
     return [...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)].every(([, name, value]) => name !== undefined && name in this.attributes && (value === undefined || this.attributes[name] === value));
   }
   closest(selector: string): Element | null {
@@ -87,8 +90,13 @@ interface PageOptions {
   navigateWhileWaiting?: 'menu' | 'dialog';
   disconnectWhileWaiting?: boolean;
   existingDialog?: boolean;
+  dialogCloseDelay?: number;
   duplicateInputs?: boolean;
   disabledInput?: boolean;
+  editorPlaceholder?: string;
+  editorWithoutMarkers?: boolean;
+  compactMedia?: boolean;
+  gifLabel?: string;
   accept?: string;
   throwOnEvent?: 'input' | 'change';
 }
@@ -98,21 +106,27 @@ function mediaPage(options: PageOptions = {}) {
   const bodyInputs: Element[] = [];
   const root = new Element('#document');
   const body = new Element('BODY'); root.append(body);
-  const toolbar = new Element('DIV', { id: 'toolbar-styling-buttons' });
+  const main = new Element('MAIN'); body.append(main);
+  const toolbar = new Element('DIV', options.compactMedia ? {} : { id: 'toolbar-styling-buttons' });
   const emojiGroup = new Element('DIV'); emojiGroup.append(new Element('BUTTON', { 'data-testid': 'btn-emoji' }));
   const mediaGroup = new Element('DIV');
-  const insert = new Element('BUTTON'), other = new Element('BUTTON'); mediaGroup.append(insert, other);
+  const insert = new Element('BUTTON', options.compactMedia ? { 'aria-label': 'Add media' } : {});
+  const other = new Element('BUTTON'); mediaGroup.append(insert, other);
   toolbar.append(emojiGroup, mediaGroup);
   const cover = new Element('INPUT', { type: 'file', 'data-testid': 'fileInput' }); cover.accept = 'image/*';
-  const editor = Object.assign(new Element('DIV', { contenteditable: 'true' }), {
+  const editorState = { getCurrentContent: () => ({ getBlockMap: () => ({ toArray: () => [] }) }) };
+  const editor = Object.assign(new Element('DIV', {
+    contenteditable: 'true', class: options.editorWithoutMarkers ? '' : 'public-DraftEditor-content', 'aria-label': options.editorPlaceholder ?? '',
+  }), {
     __reactFiber$fixture: {
-      stateNode: { props: { editorState: { getCurrentContent: () => ({ getBlockMap: () => ({ toArray: () => [] }) }) } } },
+      ...(options.editorPlaceholder ? { memoizedProps: { editorState } } : { stateNode: { props: { editorState } } }),
       return: { memoizedProps: { value: { store: { getState: () => ({ entities: { articleEntities: { entities: { '123': { title: '', media_entities: [] } } } } }) } } } },
     },
   });
-  editor.append(new Element('DIV', { 'data-contents': 'true' }));
-  body.append(toolbar, cover, editor);
-  if (options.existingDialog) body.append(new Element('DIV', { role: 'dialog' }));
+  if (!options.editorPlaceholder && !options.editorWithoutMarkers) editor.append(new Element('DIV', { 'data-contents': 'true' }));
+  main.append(toolbar, cover, editor);
+  const existingDialog = options.existingDialog ? new Element('DIV', { role: 'dialog' }) : undefined;
+  if (existingDialog) body.append(existingDialog);
   const location = { hostname: 'x.com', pathname: '/compose/articles/edit/123', href: 'https://x.com/compose/articles/edit/123' };
   let now = 0;
   let waitingFor: 'menu' | 'dialog' | undefined;
@@ -123,10 +137,11 @@ function mediaPage(options: PageOptions = {}) {
     if (delay) scheduled.push({ at: now + delay, callback });
     else callback();
   };
+  if (existingDialog && options.dialogCloseDelay !== undefined) schedule(() => existingDialog.remove(), options.dialogCloseDelay);
   const showDialog = (): void => {
     waitingFor = undefined;
-    const dialog = new Element('DIV', { role: 'dialog' });
-    const input = new Element('INPUT', { type: 'file', multiple: '' });
+    const dialog = new Element('DIV', options.compactMedia ? { 'data-testid': 'sheetDialog' } : { role: 'dialog' });
+    const input = new Element('INPUT', options.compactMedia ? { type: 'file' } : { type: 'file', multiple: '' });
     input.accept = options.accept ?? 'image/jpeg, image/png';
     input.disabled = options.disabledInput ?? false;
     const inputVersion = ++version;
@@ -147,15 +162,17 @@ function mediaPage(options: PageOptions = {}) {
     schedule(() => {
       waitingFor = undefined;
       const menu = new Element('DIV', { role: 'menu' });
-      const media = new Element('DIV', { role: 'menuitem' }, '媒体');
-      const gif = new Element('DIV', { role: 'menuitem' }, 'GIF');
+      const media = new Element('DIV', { role: 'menuitem' }, options.gifLabel || options.compactMedia ? 'Media' : '媒体');
+      const gif = options.gifLabel
+        ? new Element('DIV', { role: 'menuitem', 'aria-label': options.gifLabel })
+        : new Element('DIV', { role: 'menuitem' }, 'GIF');
       media.onClick = () => {
         mediaClicks++;
         menu.remove();
         waitingFor = 'dialog';
         schedule(showDialog, options.dialogDelay);
       };
-      menu.append(media, gif);
+      menu.append(...(options.compactMedia ? [gif, media] : [media, gif]));
       body.append(menu);
     }, options.menuDelay);
   };
@@ -237,6 +254,43 @@ test('compiled upload assigns bytes to the body dialog and never to the always-m
   assert.notEqual((await run<DraftSnapshot>(mediaPage().bridge, { kind: 'read', id: '123' })).documentId, before.documentId);
 });
 
+test('an English empty Draft.js editor and an accessible GIF label allow reading, focus and body upload', async () => {
+  const page = mediaPage({ editorPlaceholder: 'Start writing', gifLabel: 'Add GIF' });
+  const run = await compiled;
+  const snapshot = await run<DraftSnapshot>(page.bridge, { kind: 'read', id: '123' });
+  assert.ok(snapshot.content);
+  assert.ok(snapshot.saved);
+  assert.equal(await run(page.bridge, { kind: 'focus', id: '123' }), true);
+  assert.equal((await run<{ state: string }>(page.bridge, uploadAction())).state, 'submitted');
+  assert.equal(page.calls.length, 1);
+  assert.equal(page.cover.assignments, 0);
+});
+
+test('an unmarked article editor can use the compact English media menu and body file picker', async () => {
+  const page = mediaPage({ editorWithoutMarkers: true, compactMedia: true });
+  page.editor.parentElement?.append(new Element('DIV', { contenteditable: 'true', 'aria-label': 'Add a title' }));
+  const run = await compiled;
+  const snapshot = await run<DraftSnapshot>(page.bridge, { kind: 'read', id: '123' });
+  assert.ok(snapshot.content);
+  assert.ok(snapshot.saved);
+  assert.equal(snapshot.editorProbe?.candidates, 2);
+  assert.equal(snapshot.editorProbe?.draftEditors, 1);
+  assert.equal((await run<{ state: string }>(page.bridge, uploadAction())).state, 'submitted');
+  assert.equal(page.calls.length, 1);
+  assert.equal(page.cover.assignments, 0);
+});
+
+test('multiple unmarked Draft.js editors never select an arbitrary upload target', async () => {
+  const page = mediaPage({ editorWithoutMarkers: true, compactMedia: true });
+  const second = Object.assign(new Element('DIV', { contenteditable: 'true' }), { __reactFiber$fixture: page.editor.__reactFiber$fixture });
+  page.editor.parentElement?.append(second);
+  const snapshot = await (await compiled)<DraftSnapshot>(page.bridge, { kind: 'read', id: '123' });
+  assert.equal(snapshot.content, null);
+  assert.equal(snapshot.editorProbe?.draftEditors, 2);
+  await assertNotSubmitted(page, /编辑器尚未准备好/);
+  assert.equal(page.insert.clicked, 0);
+});
+
 test('a repeated upload token does not reopen a removed dialog and a new token uses the remounted input', async () => {
   const page = mediaPage(), run = await compiled;
   await run(page.bridge, uploadAction());
@@ -300,6 +354,14 @@ test('existing dialogs, ambiguous body inputs and disabled toolbar controls retu
     assert.ok(page.bodyInputs.every(input => input.assignments === 0));
     assert.equal((await run<DraftSnapshot>(page.bridge, { kind: 'read', id: '123', uploadId: 'upload-1' })).upload?.state, 'missing');
   }
+});
+
+test('the next image waits for the previous upload sheet to close before opening its picker', async () => {
+  const page = mediaPage({ existingDialog: true, dialogCloseDelay: 400, compactMedia: true });
+  assert.equal((await (await compiled)<{ state: string }>(page.bridge, uploadAction())).state, 'submitted');
+  assert.equal(page.elapsed(), 400);
+  assert.equal(page.calls.length, 1);
+  assert.equal(page.cover.assignments, 0);
 });
 
 test('a disabled body input times out with a virtual clock and unsupported formats are rejected', async () => {

@@ -91,7 +91,7 @@ test('camelCase media payload survives reload while missing or invalid entities 
   assert.throws(() => verifyContent(article, invalidRange), /范围/);
 });
 
-function simulatedBrowser(options: { existing?: boolean; mutationError?: boolean; initialCover?: string; initialText?: string; movedBeforeReload?: boolean } = {}): { bridge: BrowserBridge; calls: Array<{ name: string; args: Record<string, unknown> }>; request: DraftRequest } {
+function simulatedBrowser(options: { existing?: boolean; mutationError?: boolean; initialCover?: string; initialText?: string; movedBeforeReload?: boolean; unmounted?: boolean } = {}): { bridge: BrowserBridge; calls: Array<{ name: string; args: Record<string, unknown> }>; request: DraftRequest } {
   const request: DraftRequest = { title: 'Contract test', blocks: [{ type: 'text', kind: 'unstyled', text: 'Complete body', styles: [], links: [] }], images: [] };
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let mutations = 0;
@@ -111,6 +111,13 @@ function simulatedBrowser(options: { existing?: boolean; mutationError?: boolean
       if (action.kind === 'toast') return true as T;
       const ready = mutations === 2;
       if (ready && options.movedBeforeReload) throw new Error('MXP_PAGE_CHANGED: 浏览器已离开本次草稿，操作已停止。');
+      if (options.unmounted && !calls.some(call => call.name === 'browser_navigate' && call.args.url === 'https://x.com/compose/articles/edit/123')) {
+        return {
+          id: '123', url: 'https://x.com/compose/articles/edit/123',
+          content: null, titleInputs: [], saved: null,
+          editorProbe: { candidates: 1, candidatesWithFiber: 0, draftEditors: 0, hasEditableContent: Boolean(options.initialText) },
+        } as T;
+      }
       return {
         id: '123', url: 'https://x.com/compose/articles/edit/123',
         content: serializeContent(ready ? request.blocks : [{ type: 'text', kind: 'unstyled', text: options.initialText ?? '', styles: [], links: [] }], new Map()),
@@ -131,6 +138,22 @@ test('orchestrator reuses an X tab, creates a blank draft and returns only after
   assert.ok(!calls.some(call => call.name === 'browser_tabs' && call.args.action === 'new'));
   assert.equal(calls.filter(call => call.name === 'browser_navigate').length, 2);
   assert.equal(updates.at(-1), '草稿已保存并核对。');
+});
+
+test('a blank editor that stays unmounted is reopened once and its saved content is verified', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay = 0) => { now += delay; queueMicrotask(callback); return 0; }) as unknown as typeof setTimeout);
+  const { bridge, calls, request } = simulatedBrowser({ unmounted: true });
+  const events: string[] = [];
+  const result = await saveDraft(bridge, request, () => undefined, event => events.push(event));
+  const draftNavigations = calls.filter(call => call.name === 'browser_navigate' && call.args.url === result.url);
+  assert.equal(draftNavigations.length, 2); // Recovery, then persisted-content verification.
+  assert.equal(events.filter(event => event === 'draft-editor-reopen').length, 1);
+
+  const userEdited = simulatedBrowser({ unmounted: true, initialText: 'Text typed before the editor was recognized' });
+  await assert.rejects(() => saveDraft(userEdited.bridge, userEdited.request, () => undefined), /未识别到 X 的正文编辑器/);
+  assert.equal(userEdited.calls.filter(call => call.name === 'browser_navigate').length, 1);
 });
 
 test('existing draft and failed mutations never succeed and retain the recovery URL', async () => {
