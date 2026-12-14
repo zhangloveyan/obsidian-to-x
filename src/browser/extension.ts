@@ -1,4 +1,5 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -23,6 +24,22 @@ export function chromeUserDataDirectories(): string[] {
   }
   const configuration = environment('CHROME_CONFIG_HOME') || environment('XDG_CONFIG_HOME') || join(home, '.config');
   return ['google-chrome', 'google-chrome-beta', 'google-chrome-unstable'].map(channel => join(configuration, channel));
+}
+
+/** Let Chrome open the extension itself when macOS protects its profile directory. */
+export async function chromeExecutableForProtectedProfile(): Promise<string | undefined> {
+  if (process.platform !== 'darwin') return;
+  try { await readdir(chromeUserDataDirectories()[0]!); return; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'EACCES') return;
+  }
+  const app = 'Google Chrome.app/Contents/MacOS/Google Chrome';
+  for (const directory of ['/Applications', join(homedir(), 'Applications')]) {
+    const executable = join(directory, app);
+    try { await access(executable, constants.X_OK); return executable; }
+    catch { /* Try the other standard installation location. */ }
+  }
 }
 
 async function profileDirectories(root: string): Promise<string[]> {

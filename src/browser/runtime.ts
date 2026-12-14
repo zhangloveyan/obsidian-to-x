@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserBridge, ConnectionSettings, DiagnosticSink } from '../model';
 import { detectRuntime } from './discovery';
+import { chromeExecutableForProtectedProfile } from './extension';
 import { classifyDiagnosticError } from '../diagnostics';
 
 const TOKEN_KEY = 'PLAYWRIGHT_MCP_EXTENSION_TOKEN';
@@ -118,11 +119,14 @@ export async function connectBrowser(settings: ConnectionSettings, diagnostic?: 
   const version = (value: string): string => /^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value) ? value : 'unknown';
   emitDiagnostic(diagnostic, 'runtime.versions', { nodeVersion: version(installed.node.version), mcpVersion: version(installed.mcp.version) });
   const directory = await mkdtemp(join(tmpdir(), 'markdown-x-publisher-'));
+  const executable = await chromeExecutableForProtectedProfile();
+  const args = [installed.mcp.path, '--extension', '--browser', 'chrome', '--codegen', 'none', '--output-dir', directory];
+  if (executable) args.push('--executable-path', executable);
   const transport = new StdioClientTransport({
     command: installed.node.path,
     // MCP otherwise echoes the evaluated source, including image bytes, back
     // in its response. Large articles exceed the SDK's 10 MiB read buffer.
-    args: [installed.mcp.path, '--extension', '--browser', 'chrome', '--codegen', 'none', '--output-dir', directory],
+    args,
     env: browserEnvironment(getDefaultEnvironment(), token),
     // The official SDK uses shell:false and windowsHide:true on Windows.
     // Discard server diagnostics: connection URLs can contain the token.

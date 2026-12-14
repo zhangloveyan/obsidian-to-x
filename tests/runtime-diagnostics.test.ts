@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
+import { constants } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import type { BrowserBridge, ConnectionSettings, DiagnosticSink } from '../src/model';
 
 const settings = { nodePath: 'private-node-path', mcpPath: 'private-mcp-path', token: 'private-connection-token' };
 
-async function fixture() {
+async function fixture(profile?: { platform: string; error?: string; executable?: string }) {
   const bundle = await build({
     stdin: { contents: "export { connectBrowser, testConnection } from './src/browser/runtime';", resolveDir: resolve('.') },
     bundle: true, platform: 'node', format: 'cjs', write: false,
@@ -42,14 +43,64 @@ async function fixture() {
     } }],
   });
   const require = createRequire(import.meta.url);
+  const reads: string[] = [], checks: string[] = [];
   const context = createContext({
-    module: { exports: {} }, process, console, TextEncoder, mode: 'success',
-    require: (name: string) => name === 'node:fs/promises' ? { mkdtemp: async () => 'private-temp-path' } : require(name),
+    module: { exports: {} }, process: { platform: profile?.platform ?? 'linux' }, console, TextEncoder, mode: 'success',
+    require: (name: string) => {
+      if (name === 'node:os') return { homedir: () => '/Users/fixture', tmpdir: () => '/tmp' };
+      if (name === 'node:path') return posix;
+      if (name === 'node:fs/promises') return {
+        mkdtemp: async () => 'private-temp-path',
+        readdir: async (path: string) => {
+          reads.push(path);
+          if (profile?.error) throw Object.assign(new Error('profile unavailable'), { code: profile.error });
+          return [];
+        },
+        access: async (path: string, mode: number) => {
+          checks.push(path);
+          if (mode !== constants.X_OK || profile?.executable !== path) throw new Error('not executable');
+        },
+      };
+      return require(name);
+    },
   });
   runInContext(bundle.outputFiles[0]!.text, context);
-  return { context, connect: context.module.exports.connectBrowser as (settings: ConnectionSettings, diagnostic?: DiagnosticSink) => Promise<BrowserBridge>,
+  return { context, reads, checks, connect: context.module.exports.connectBrowser as (settings: ConnectionSettings, diagnostic?: DiagnosticSink) => Promise<BrowserBridge>,
     test: context.module.exports.testConnection as (settings: ConnectionSettings, diagnostic?: DiagnosticSink) => Promise<string> };
 }
+
+test('macOS uses an executable Chrome only when the default profile cannot be read due to permissions', async () => {
+  const app = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const local = '/Users/fixture' + app;
+  for (const { error, executable, expected } of [
+    { error: 'EPERM', executable: app, expected: [app] },
+    { error: 'EACCES', executable: local, expected: [app, local] },
+    { error: 'EACCES', executable: undefined, expected: [app, local] },
+  ]) {
+    const { connect, context, reads, checks } = await fixture({ platform: 'darwin', error, executable });
+    const bridge = await connect(settings);
+    await bridge.close();
+    assert.deepEqual(reads, ['/Users/fixture/Library/Application Support/Google/Chrome']);
+    assert.deepEqual(checks, expected);
+    const args = [...context.transportArgs];
+    assert.ok(args.includes('--extension'));
+    assert.ok(!args.includes(settings.token));
+    if (executable) assert.deepEqual(args.slice(-2), ['--executable-path', executable]);
+    else assert.ok(!args.includes('--executable-path'));
+  }
+});
+
+test('normal macOS profiles, missing folders, Windows and Linux retain default MCP arguments', async () => {
+  for (const profile of [{ platform: 'darwin' }, { platform: 'darwin', error: 'ENOENT' },
+    { platform: 'win32', error: 'EACCES' }, { platform: 'linux', error: 'EPERM' }]) {
+    const { connect, context, reads, checks } = await fixture(profile);
+    const bridge = await connect(settings);
+    await bridge.close();
+    assert.equal(reads.length, profile.platform === 'darwin' ? 1 : 0);
+    assert.deepEqual(checks, []);
+    assert.deepEqual([...context.transportArgs], [settings.mcpPath, '--extension', '--browser', 'chrome', '--codegen', 'none', '--output-dir', 'private-temp-path']);
+  }
+});
 
 test('runtime disables code echo and logs timing without paths, credentials, expressions or results', async () => {
   const { connect, context } = await fixture();
