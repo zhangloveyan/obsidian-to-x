@@ -140,6 +140,7 @@ export interface DraftSnapshot {
   documentId?: string;
   upload?: { state: 'submitted' | 'rejected' | 'missing' };
   content: unknown | null;
+  editorProbe?: { candidates: number; candidatesWithFiber: number; draftEditors: number; hasEditableContent: boolean };
   titleInputs: string[];
   saved: { title: string; cover: string | null; media: string[] } | null;
 }

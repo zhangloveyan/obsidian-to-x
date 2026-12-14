@@ -81,19 +81,40 @@ async function pageProgram(action: Exclude<PageAction, { kind: 'create' }>): Pro
     setTimeout(() => note.remove(), 3000);
     return true;
   }
-  const editor = document.querySelector<HTMLElement>('[data-contents="true"]')?.closest<HTMLElement>('[contenteditable="true"]') ?? null;
-  let fiber: Fiber | undefined;
-  if (editor) {
-    const key = Object.keys(editor).find(key => key.startsWith('__reactFiber$'));
-    fiber = key ? (editor as unknown as Record<string, Fiber>)[key] : undefined;
+  const editableSelector = '[contenteditable="true"]';
+  const dialogSelector = '[role="dialog"], [data-testid="sheetDialog"]';
+  const marked = new Set<HTMLElement>();
+  for (const marker of document.querySelectorAll<HTMLElement>('[data-contents="true"], .public-DraftEditor-content, [data-testid="composer"]')) {
+    const editable = marker.closest<HTMLElement>(editableSelector);
+    if (editable) marked.add(editable);
   }
-  let content: DraftContent | undefined;
-  let saved: SavedArticle | undefined;
-  for (let current = fiber, depth = 0; current && depth < 180; current = current.return, depth++) {
-    const props = current.stateNode?.props;
-    content ??= props?.editorState?.getCurrentContent();
-    if (pathId && !saved) saved = current.memoizedProps?.value?.store?.getState().entities?.articleEntities?.entities?.[pathId];
+  const candidates = new Set([...marked, ...document.querySelectorAll<HTMLElement>(`main ${editableSelector}`)]);
+  const editors: Array<{ node: HTMLElement; content: DraftContent; saved?: SavedArticle }> = [];
+  let candidatesWithFiber = 0;
+  for (const node of candidates) {
+    if (!pathId || node.closest(dialogSelector)) continue;
+    // Older layouts can mount the original data-contents editor outside main.
+    if (!node.closest('main') && !node.querySelector('[data-contents="true"]')) continue;
+    const key = Object.getOwnPropertyNames(node).find(name => name.startsWith('__reactFiber$'));
+    if (!key) continue;
+    candidatesWithFiber++;
+    const fiber = (node as unknown as Record<string, Fiber>)[key];
+    let content: DraftContent | undefined;
+    let saved: SavedArticle | undefined;
+    for (let current = fiber, depth = 0; current && depth < 180; current = current.return, depth++) {
+      const state = current.stateNode?.props?.editorState ?? current.memoizedProps?.editorState;
+      if (!content && typeof state?.getCurrentContent === 'function') {
+        const candidate = state.getCurrentContent();
+        if (typeof candidate?.getBlockMap === 'function') content = candidate;
+      }
+      saved ??= current.memoizedProps?.value?.store?.getState().entities?.articleEntities?.entities?.[pathId];
+    }
+    if (content) editors.push({ node, content, saved });
   }
+  // Generic Draft.js markers and a shared store cannot distinguish two editors.
+  const only = editors.length === 1 ? editors[0] : undefined;
+  const resolved = only && (marked.has(only.node) || only.saved) ? only : undefined;
+  const editor = resolved?.node, content = resolved?.content, saved = resolved?.saved;
   if (action.kind === 'focus') {
     if (!editor || !content) throw new Error('X 文章编辑器尚未准备好。');
     editor.focus();
@@ -115,7 +136,7 @@ async function pageProgram(action: Exclude<PageAction, { kind: 'create' }>): Pro
           throw new Error('MXP_PAGE_CHANGED: 浏览器已离开本次草稿或编辑器已重建，未提交图片。');
         }
       };
-      const waitForElement = async <T>(find: () => T | null): Promise<T> => {
+      const waitForElement = async <T>(find: () => T | null, message = 'X 正文媒体选择窗口未准备好，请关闭其他弹窗后重试。'): Promise<T> => {
         const deadline = Date.now() + 8000;
         while (Date.now() < deadline) {
           assertDraft();
@@ -123,15 +144,15 @@ async function pageProgram(action: Exclude<PageAction, { kind: 'create' }>): Pro
           if (found) return found;
           await new Promise(resolve => setTimeout(resolve, 100));
         }
-        throw new Error('X 正文媒体选择窗口未准备好，请关闭其他弹窗后重试。');
+        throw new Error(message);
       };
       // The always-mounted file input is the cover. Body images use X's insert
       // dialog, opened through the current toolbar and its media/GIF section.
-      if (document.querySelector('[role="dialog"]')) throw new Error('请先关闭 X 页面中已打开的弹窗，再保存文章。');
-      const toolbar = document.getElementById('toolbar-styling-buttons');
-      const group = toolbar?.querySelector('[data-testid="btn-emoji"]')?.parentElement?.nextElementSibling;
-      const buttons = group?.querySelectorAll<HTMLButtonElement>('button');
-      if (buttons?.length !== 2 || !buttons[0] || buttons[0].disabled) throw new Error('X 正文媒体工具栏已变化，未提交图片。');
+      const visible = (node: HTMLElement) => node.getClientRects().length > 0 &&
+        !node.closest('[aria-hidden="true"], [inert], [hidden]') && getComputedStyle(node).visibility === 'visible';
+      // X can bind the image and return its ID before the upload sheet closes.
+      await waitForElement(() => [...document.querySelectorAll<HTMLElement>(dialogSelector)].some(visible) ? null : true,
+        '请先关闭 X 页面中已打开的弹窗，再保存文章。');
       editor.focus();
       const range = document.createRange();
       range.selectNodeContents(editor);
@@ -141,16 +162,39 @@ async function pageProgram(action: Exclude<PageAction, { kind: 'create' }>): Pro
       selection.removeAllRanges();
       selection.addRange(range);
       editor.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-      buttons[0].click();
+      const insert = await waitForElement(() => {
+        const available = (button: HTMLElement) => !(button as HTMLButtonElement).disabled &&
+          button.getAttribute('aria-disabled') !== 'true' && visible(button);
+        const toolbar = document.getElementById('toolbar-styling-buttons');
+        const group = toolbar?.querySelector('[data-testid="btn-emoji"]')?.parentElement?.nextElementSibling;
+        const buttons = group?.querySelectorAll<HTMLButtonElement>('button');
+        if (buttons?.length === 2 && buttons[0] && available(buttons[0])) return buttons[0];
+        const controls = [...document.querySelectorAll<HTMLElement>('main button, main [role="button"]')].filter(button => {
+          const label = button.getAttribute('aria-label') || button.textContent || '';
+          return available(button) && /^(?:insert|add media|插入|添加媒体内容|新增媒體內容)$/i.test(label.trim());
+        });
+        if (controls.length > 1) throw new Error('X 正文媒体入口不唯一，未提交图片。');
+        return controls[0] ?? null;
+      }, 'X 正文媒体工具栏已变化，未提交图片。');
+      assertDraft();
+      insert.click();
       const mediaItem = await waitForElement(() => {
-        const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
-        const gif = items.findIndex(item => item.textContent?.trim() === 'GIF');
-        return gif === 1 && items.length >= 2 ? items[0]! : null;
+        const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].filter(visible);
+        const media = items.filter(item => /^(?:media|add media|媒体|媒體)$/i.test((item.getAttribute('aria-label') || item.textContent || '').trim()));
+        if (media.length === 1) return media[0]!;
+        if (media.length > 1) throw new Error('X 正文媒体菜单入口不唯一，未提交图片。');
+        const gifs = items.filter(item => /\bGIFs?\b/i.test(`${item.getAttribute('aria-label') ?? ''} ${item.textContent ?? ''}`));
+        return gifs.length === 1 && gifs[0] === items[1] ? items[0]! : null;
       });
       assertDraft();
       mediaItem.click();
       const input = await waitForElement(() => {
-        const inputs = [...document.querySelectorAll<HTMLInputElement>('[role="dialog"] input[type="file"][multiple]')];
+        // X hides its file input even in an open picker. Check the sheet itself.
+        const inputs = [...document.querySelectorAll<HTMLInputElement>('[role="dialog"] input[type="file"][multiple], [data-testid="sheetDialog"] input[type="file"]')]
+          .filter(input => {
+            const dialog = input.closest<HTMLElement>(dialogSelector);
+            return dialog && visible(dialog);
+          });
         if (inputs.length > 1) throw new Error('X 正文图片入口不唯一，未提交图片。');
         return inputs.length === 1 && !inputs[0]!.disabled ? inputs[0]! : null;
       });
@@ -206,6 +250,10 @@ async function pageProgram(action: Exclude<PageAction, { kind: 'create' }>): Pro
     url: location.href, id: pathId, documentId: memory.documentId,
     ...(action.uploadId ? { upload: { state: memory.uploads[action.uploadId]?.articleId === pathId ? memory.uploads[action.uploadId]!.state : 'missing' as const } } : {}),
     content: blocks ? { blocks, entity_map } : null,
+    editorProbe: {
+      candidates: candidates.size, candidatesWithFiber, draftEditors: editors.length,
+      hasEditableContent: [...candidates].some(node => Boolean(node.textContent || node.querySelector('img,video'))),
+    },
     titleInputs: [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')].map(input => input.value),
     saved: saved ? { title: saved.title ?? '', cover: saved.cover_media?.media_id ? String(saved.cover_media.media_id) : null, media: (saved.media_entities ?? []).map(media => String(media.media_id)) } : null,
   } satisfies DraftSnapshot;

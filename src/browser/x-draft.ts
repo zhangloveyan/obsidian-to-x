@@ -117,10 +117,14 @@ function requestedAssets(request: DraftRequest): MediaAsset[] {
   return result;
 }
 
+function hasEmptyBody(snapshot: DraftSnapshot): boolean {
+  const content = snapshot.content as { blocks?: Array<{ type: string; text: string; entity_ranges: unknown[] }> } | null;
+  return Boolean(content?.blocks?.length && content.blocks.every(block => block.type === 'unstyled' && block.text === '' && block.entity_ranges.length === 0));
+}
+
 function assertEmptyDraft(snapshot: DraftSnapshot): void {
   if (!snapshot.saved || snapshot.saved.title || snapshot.saved.cover || snapshot.saved.media.length) throw new Error('新建入口没有返回空白草稿，已停止以保护已有内容。');
-  const content = snapshot.content as { blocks?: Array<{ type: string; text: string; entity_ranges: unknown[] }> } | null;
-  if (!content?.blocks?.length || content.blocks.some(block => block.type !== 'unstyled' || block.text !== '' || block.entity_ranges.length)) throw new Error('新建草稿不是空白内容，已停止保存。');
+  if (!hasEmptyBody(snapshot)) throw new Error('新建草稿不是空白内容，已停止保存。');
 }
 
 async function reloadDraft(bridge: BrowserBridge, draft: DraftResult, verify?: (snapshot: DraftSnapshot) => void): Promise<DraftSnapshot> {
@@ -177,19 +181,48 @@ export async function saveDraft(bridge: BrowserBridge, request: DraftRequest, pr
       await openArticleList(bridge);
       stage('create-draft');
       const created = await waitFor('等待新建文章入口', () => runPage<{ previous: string[] }>(bridge, { kind: 'create' }));
+      stage('wait-draft-editor');
+      progress('正在等待 X 草稿编辑器就绪…');
+      let retryAt = Infinity;
+      let lastReadiness = '';
       const empty = await waitFor('等待新草稿编辑器', async () => {
         const snapshot = await runPage<DraftSnapshot>(bridge, { kind: 'read', ...(draft ? { id: draft.id } : {}) });
         if (draft && snapshot.id !== draft.id) throw new PageChangedError();
         if (snapshot.id && !draft) {
-          draft = { id: snapshot.id, url: `https://x.com/compose/articles/edit/${snapshot.id}` };
+          const url = `https://x.com/compose/articles/edit/${snapshot.id}`;
+          if (created.previous.includes(snapshot.id)) throw new PageOperationError(`新建入口打开了已有草稿，已停止保存：${url}`);
+          draft = { id: snapshot.id, url };
           session.draft = draft;
+          retryAt = Date.now() + 10_000;
         }
         if (!snapshot.id && new URL(snapshot.url).pathname !== '/compose/articles') throw new PageChangedError();
-        return snapshot.id && snapshot.content && snapshot.saved ? snapshot : null;
+        const probe = snapshot.editorProbe;
+        const readiness = {
+          draftOpen: Boolean(snapshot.id), editorReady: snapshot.content !== null, savedRecordReady: snapshot.saved !== null,
+          editorCandidates: probe?.candidates ?? null, candidatesWithFiber: probe?.candidatesWithFiber ?? null, draftEditors: probe?.draftEditors ?? null,
+        };
+        const encoded = JSON.stringify(readiness);
+        if (encoded !== lastReadiness) {
+          lastReadiness = encoded;
+          note('draft-editor-readiness', readiness);
+        }
+        if (draft && snapshot.content && snapshot.saved) return snapshot;
+        // A remount can hide earlier edits. Once seen, never reload this draft automatically.
+        if (draft && (probe?.hasEditableContent || snapshot.titleInputs.some(Boolean) || snapshot.saved?.title ||
+            snapshot.saved?.cover || snapshot.saved?.media.length || (snapshot.content && !hasEmptyBody(snapshot)))) {
+          retryAt = Infinity;
+        }
+        if (draft && Date.now() >= retryAt && snapshot.url === draft.url && probe?.hasEditableContent === false && probe.draftEditors <= 1) {
+          retryAt = Infinity;
+          progress('正在重新打开刚创建的 X 草稿…');
+          note('draft-editor-reopen', readiness);
+          await bridge.call('browser_navigate', { url: draft.url });
+        }
+        if (draft) throw new Error(snapshot.content ? '已打开草稿，但未读到 X 的草稿保存记录。' : '已打开草稿，但未识别到 X 的正文编辑器。');
+        return null;
       });
       draft = session.draft;
       if (!draft) throw new Error('没有读取到新草稿地址。');
-      if (created.previous.includes(draft.id)) throw new Error('新建入口打开了已有草稿，已停止保存。');
       assertEmptyDraft(empty);
       session.knownContent = rememberContent(empty);
       describe(empty);
