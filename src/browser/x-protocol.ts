@@ -1,7 +1,8 @@
 import type { XContent } from '../model';
+import { linkMismatch, styleMismatch, type EntitySignature } from './formatting';
 
 type RecordValue = Record<string, unknown>;
-interface ComparableBlock { type: string; text: string; styles: string[]; entities: string[]; }
+interface ComparableBlock { type: string; text: string; styles: string[]; entities: EntitySignature[]; }
 
 function object(value: unknown, context: string): RecordValue {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${context}格式无效。`);
@@ -62,6 +63,27 @@ export function contentMediaIds(content: unknown): string[] {
   return result;
 }
 
+/** X imports raw ranges in Unicode code points. The editor and our snapshots
+ * use UTF-16, so convert both ends only when building a mutation payload. */
+export function toXContentState(content: XContent): XContent {
+  const blocks = content.blocks.map(block => {
+    if ((!block.inline_style_ranges.length && !block.entity_ranges.length) || !/[\u{10000}-\u{10ffff}]/u.test(block.text)) return block;
+    const positions = [0];
+    let units = 0, points = 0;
+    for (const character of block.text) {
+      units += character.length;
+      positions[units] = ++points;
+    }
+    function convert<T extends { offset: number; length: number }>(range: T): T {
+      const start = positions[range.offset], end = positions[range.offset + range.length];
+      if (start === undefined || end === undefined || end <= start) throw new Error('文字格式或链接的范围无效。');
+      return { ...range, offset: start, length: end - start };
+    }
+    return { ...block, inline_style_ranges: block.inline_style_ranges.map(convert), entity_ranges: block.entity_ranges.map(convert) };
+  });
+  return { ...content, blocks };
+}
+
 function comparable(content: unknown): ComparableBlock[] {
   const value = object(content, '正文');
   const entities = new Map<string, RecordValue>();
@@ -83,7 +105,7 @@ function comparable(content: unknown): ComparableBlock[] {
       const style = string(range.style, '样式名称').toUpperCase();
       for (let position = start; position < end; position++) coverage[position]?.add(style);
     }
-    const signatures: string[] = [];
+    const signatures: EntitySignature[] = [];
     for (const item of list(block.entity_ranges, '实体范围')) {
       const range = object(item, '实体范围');
       const [start, end] = bounds(range, text);
@@ -104,10 +126,11 @@ function comparable(content: unknown): ComparableBlock[] {
         }
         default: throw new Error(`无法核验实体类型 ${kind}。`);
       }
-      signatures.push(JSON.stringify([start, end, kind, payload]));
+      signatures.push([start, end, kind, payload]);
     }
     if (type === 'atomic' && signatures.length === 0) throw new Error('原子段落缺少图片、代码或表格。');
-    return { type, text, styles: coverage.map(styles => [...styles].sort().join(',')), entities: signatures.sort() };
+    signatures.sort((a, b) => a[0] - b[0] || a[1] - b[1] || JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    return { type, text, styles: coverage.map(styles => [...styles].sort().join(',')), entities: signatures };
   });
   // Draft appends an empty caret paragraph after atomic blocks.
   while (blocks.length > 1) {
@@ -129,8 +152,16 @@ export function verifyContent(expected: XContent, actual: unknown): void {
     const label = `第 ${index + 1} 段`;
     if (before.type !== after.type) throw new Error(`${label}类型不一致。`);
     if (before.text !== after.text) throw new Error(`${label}完整文字不一致。`);
-    if (JSON.stringify(before.styles) !== JSON.stringify(after.styles)) throw new Error(`${label}文字样式不一致。`);
-    if (JSON.stringify(before.entities) !== JSON.stringify(after.entities)) throw new Error(`${label}链接、图片、代码或表格不一致。`);
+    const position = before.styles.findIndex((style, i) => style !== after.styles[i]);
+    if (position >= 0) throw styleMismatch(index, before.text, before.styles, after.styles, position);
+    for (let i = 0; i < Math.max(before.entities.length, after.entities.length); i++) {
+      const expected = before.entities[i], actual = after.entities[i];
+      if (JSON.stringify(expected) === JSON.stringify(actual)) continue;
+      if (before.type !== 'atomic' && (!expected || expected[2] === 'LINK') && (!actual || actual[2] === 'LINK')) {
+        throw linkMismatch(index, before.text, expected, actual);
+      }
+      throw new Error(`${label}链接、图片、代码或表格不一致。`);
+    }
   }
 }
 

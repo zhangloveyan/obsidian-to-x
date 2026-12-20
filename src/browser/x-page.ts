@@ -1,6 +1,7 @@
 import { serializeContent } from '../content/article';
 import type { BrowserBridge, MediaAsset, UploadedMedia, XContent } from '../model';
 import type { DraftSnapshot } from './x-protocol';
+import { FormattingMismatchError } from './formatting';
 import { createArticleDraft } from './article-controls';
 
 interface Character { getEntity(): string | null; getStyle(): { toArray(): string[]; has(value: string): boolean }; }
@@ -279,18 +280,19 @@ export async function runPage<T>(bridge: BrowserBridge, action: PageAction): Pro
 
 export async function waitFor<T>(label: string, probe: () => Promise<T | null>, timeout = 30_000): Promise<T> {
   const deadline = Date.now() + timeout;
-  let last = '页面尚未准备好';
+  let last: unknown = '页面尚未准备好';
   while (Date.now() < deadline) {
     try {
       const result = await probe();
       if (result !== null) return result;
     } catch (error) {
       if (error instanceof PageChangedError || error instanceof PageOperationError || error instanceof ResumeRejectedError) throw error;
-      last = error instanceof Error ? error.message : String(error);
+      last = error;
     }
     await new Promise(resolve => setTimeout(resolve, 600));
   }
-  throw new Error(`${label}超时：${last}`);
+  if (last instanceof FormattingMismatchError) throw last;
+  throw new Error(`${label}超时：${last instanceof Error ? last.message : String(last)}`);
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {

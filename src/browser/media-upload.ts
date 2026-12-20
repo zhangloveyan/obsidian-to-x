@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BrowserBridge, DiagnosticSink, MediaAsset, Progress, UploadedMedia, XContent } from '../model';
 import { PageChangedError, ResumeRejectedError, runPage } from './x-page';
 import { verifyContent, type DraftSnapshot } from './x-protocol';
+import { FormattingMismatchError } from './formatting';
 
 type MediaResult = UploadedMedia & { source: string; localIdIsFallback?: boolean };
 interface ObservedMedia {
@@ -118,14 +119,20 @@ function assertPage(snapshot: DraftSnapshot, articleId: string): void {
 function checkBody(session: MediaUploadSession, body: XContent): void {
   if (!session.body) return;
   try { verifyContent(session.body, body); }
-  catch { throw new ResumeRejectedError('当前草稿正文已变化，不能继续此前的图片上传。'); }
+  catch (error) {
+    if (error instanceof FormattingMismatchError) throw error;
+    throw new ResumeRejectedError('当前草稿正文已变化，不能继续此前的图片上传。');
+  }
 }
 
 /** Recheck the non-media body after a reload before writing canonical content. */
 export function verifyUploadBody(content: unknown, expected: XContent): void {
   const body = inspect(content).body;
   try { verifyContent(expected, body); }
-  catch { throw new ResumeRejectedError('刷新后的草稿正文已变化，已停止保存以保护当前内容。'); }
+  catch (error) {
+    if (error instanceof FormattingMismatchError) throw error;
+    throw new ResumeRejectedError('刷新后的草稿正文已变化，已停止保存以保护当前内容。');
+  }
 }
 
 function addUnique(values: string[], value: string): void {

@@ -67,7 +67,8 @@
   color: var(--text-normal);
   overflow-wrap: anywhere;
 }
-.mxp-connection-status { padding: 10px 12px; background: var(--background-secondary); border-radius: 8px; }
+.mxp-connection-status, .mxp-format-comparison { padding: 10px 12px; background: var(--background-secondary); border-radius: 8px; }
+.mxp-format-comparison { margin-top: 8px; white-space: pre-wrap; }
 
 /* Settings: edited paths stay separate from the active configuration. */
 .mxp-settings-title { margin: 0 0 26px; padding: 0; border: 0; }

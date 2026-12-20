@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BrowserBridge, DraftRequest, XContent } from '../src/model';
-import { serializeContent } from '../src/content/article';
+import { parseNote, serializeContent } from '../src/content/article';
 import { saveDraft } from '../src/browser/x-draft';
 import { PageChangedError, PageOperationError, runPage, waitFor } from '../src/browser/x-page';
-import { verifyContent, verifyDraft, verifyMutation } from '../src/browser/x-protocol';
+import { toXContentState, verifyContent, verifyDraft, verifyMutation } from '../src/browser/x-protocol';
+import { FormattingMismatchError } from '../src/browser/formatting';
 import type { DraftSnapshot } from '../src/browser/x-protocol';
 
 const article: XContent = {
@@ -61,7 +62,7 @@ test('emoji decoration and editor keys can change without hiding text or style l
   actual.blocks.push({ key: 'caret', type: 'unstyled', text: '', data: {}, inline_style_ranges: [], entity_ranges: [] });
   verifyContent(article, actual);
   actual.blocks[0]!.inline_style_ranges.pop();
-  assert.throws(() => verifyContent(article, actual), /样式/);
+  assert.throws(() => verifyContent(article, actual), /加粗范围.*\n.*\n原文加粗 「标题」\n草稿加粗 「标」/);
   actual.blocks[0]!.text = '标题 🙂 link';
   assert.throws(() => verifyContent(article, actual), /文字/);
 });
@@ -76,8 +77,47 @@ test('body verification detects changed list kind, links, code, table and image 
     if (index === 0) data.url = 'https://example.com/other';
     else if (index < 3) data.markdown = 'different text';
     else data.media_items = [{ media_id: 'other-id' }];
-    assert.throws(() => verifyContent(article, actual), /链接、图片、代码或表格/);
+    assert.throws(() => verifyContent(article, actual), index === 0 ? /链接地址与 X 草稿不一致.*\n.*\n请检查链接 「link」/ : /链接、图片、代码或表格/);
   }
+});
+
+test('mutations count code points before and inside overlapping styles and links without changing editor snapshots', () => {
+  const note = parseNote('中😀 **粗😀** *斜* ~~删~~ ***合😀*** [链😀](https://example.com)\n\n👩‍💻 𠀀 [**甲🧑🏽‍🚀乙**](https://example.com/x)\n\n**中文**', 'note');
+  const local = serializeContent(note.blocks, new Map());
+  const original = structuredClone(local);
+  const wire = toXContentState(local);
+  assert.deepEqual(wire.blocks[0]?.inline_style_ranges, [
+    { offset: 3, length: 2, style: 'Bold' },
+    { offset: 6, length: 1, style: 'Italic' },
+    { offset: 8, length: 1, style: 'Strikethrough' },
+    { offset: 10, length: 2, style: 'Italic' },
+    { offset: 10, length: 2, style: 'Bold' },
+  ]);
+  assert.deepEqual(wire.blocks[0]?.entity_ranges, [{ key: 0, offset: 13, length: 2 }]);
+  assert.deepEqual(wire.blocks[1]?.inline_style_ranges, [{ offset: 6, length: 6, style: 'Bold' }]);
+  assert.deepEqual(wire.blocks[1]?.entity_ranges, [{ key: 1, offset: 6, length: 6 }]);
+  assert.deepEqual(wire.blocks[2], original.blocks[2]);
+  assert.deepEqual(wire.entity_map, original.entity_map);
+  assert.deepEqual(local, original);
+  assert.deepEqual(toXContentState(local), wire);
+  assert.ok(!JSON.stringify(wire).includes('sourceLine'));
+});
+
+test('formatting errors show the affected run and nearby text, not unrelated styles or link destinations', () => {
+  const note = parseNote('*甲*普通文字*乙* [说明](https://example.com/private)文字', 'note');
+  const local = serializeContent(note.blocks, new Map());
+  const changed = structuredClone(local);
+  changed.blocks[0]!.inline_style_ranges.shift();
+  assert.throws(() => verifyContent(local, changed), /原文斜体 「甲」\n草稿斜体 此处没有/);
+  assert.throws(() => verifyContent(changed, local), /原文斜体 此处没有\n草稿斜体 「甲」/);
+  const link = structuredClone(local);
+  link.blocks[0]!.entity_ranges[0]!.offset++;
+  assert.throws(() => verifyContent(local, link), (error: unknown) => {
+    assert.ok(error instanceof FormattingMismatchError);
+    assert.match(error.message, /原文链接 「说明」\n草稿链接 「明文」/);
+    assert.doesNotMatch(error.message, /example\.com/);
+    return true;
+  });
 });
 
 test('camelCase media payload survives reload while missing or invalid entities fail', () => {

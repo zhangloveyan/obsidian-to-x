@@ -2,7 +2,7 @@ export type TextKind = 'unstyled' | 'header-one' | 'header-two' | 'blockquote' |
 export interface TextStyle { offset: number; length: number; style: 'Bold' | 'Italic' | 'Strikethrough'; }
 export interface TextLink { offset: number; length: number; url: string; }
 export type ContentBlock =
-  | { type: 'text'; kind: TextKind; text: string; styles: TextStyle[]; links: TextLink[] }
+  | { type: 'text'; kind: TextKind; text: string; styles: TextStyle[]; links: TextLink[]; sourceLine?: number }
   | { type: 'image'; source: string; alt: string }
   | { type: 'markdown'; markdown: string };
 export interface ParsedNote { title: string; body: string; blocks: ContentBlock[]; }

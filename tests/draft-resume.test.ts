@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { BrowserBridge, DraftRequest, XContent } from '../src/model';
-import { serializeContent } from '../src/content/article';
+import { parseNote, serializeContent } from '../src/content/article';
 import { saveDraft, type DraftSaveSession } from '../src/browser/x-draft';
+import { FormattingMismatchError } from '../src/browser/formatting';
+import { classifyDiagnosticError } from '../src/diagnostics';
 
 function fastPolling(t: TestContext): void {
   let now = 0;
@@ -10,7 +12,7 @@ function fastPolling(t: TestContext): void {
   t.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay = 0) => { now += delay; queueMicrotask(callback); return 0; }) as unknown as typeof setTimeout);
 }
 
-function resumableBrowser(options: { failTitle?: boolean; pendingTransportFailure?: boolean; seedResponseFailure?: boolean; seedNotSaved?: boolean; contentResponseFailure?: boolean } = {}) {
+function resumableBrowser(options: { failTitle?: boolean; pendingTransportFailure?: boolean; seedResponseFailure?: boolean; seedNotSaved?: boolean; contentResponseFailure?: boolean; readBack?: (content: XContent, final: boolean) => void } = {}) {
   const request: DraftRequest = {
     title: 'Continue this article',
     blocks: [{ type: 'text', kind: 'unstyled', text: 'Body with a photo', styles: [], links: [] }, { type: 'image', source: 'photo.png', alt: '' }],
@@ -57,11 +59,13 @@ function resumableBrowser(options: { failTitle?: boolean; pendingTransportFailur
       }
       if (action.operation === 'ArticleEntityUpdateContent') {
         contentWrites++;
+        const content = structuredClone(action.variables!.content_state as XContent);
+        options.readBack?.(content, uploadCount > 0);
         if (!uploadCount) {
-          if (!options.seedNotSaved || seedFailed) seed = structuredClone(action.variables!.content_state as XContent);
+          if (!options.seedNotSaved || seedFailed) seed = content;
           if (options.seedResponseFailure && !seedFailed) { seedFailed = true; return { status: 503, body: null } as T; }
         } else {
-          finalContent = structuredClone(action.variables!.content_state as XContent);
+          finalContent = content;
           if (options.contentResponseFailure && !finalFailed) { finalFailed = true; return { status: 503, body: null } as T; }
         }
         return { status: 200, body: { data: { saved: true } } } as T;
@@ -78,6 +82,67 @@ function resumableBrowser(options: { failTitle?: boolean; pendingTransportFailur
     async close() { throw new Error('The caller owns the connection'); },
   };
   return { bridge, request, activity, finalReads: () => finalReads, uploads: () => uploadCount, contentWrites: () => contentWrites, finishPending: () => { uploadsVisible = true; }, leavePage: () => { away = true; }, editBody: () => { userEdited = true; } };
+}
+
+// Model X importing raw code-point ranges and exposing UTF-16 editor positions.
+function importIntoEditor(content: XContent): void {
+  for (const block of content.blocks) {
+    const points = [...block.text];
+    for (const range of [...block.inline_style_ranges, ...block.entity_ranges]) {
+      const { offset, length } = range;
+      range.offset = points.slice(0, offset).join('').length;
+      range.length = points.slice(offset, offset + length).join('').length;
+    }
+  }
+}
+
+test('initial save, retry and final write all convert ranges exactly once across image upload', async t => {
+  fastPolling(t);
+  const writes: XContent[] = [];
+  const run = resumableBrowser({ seedResponseFailure: true, seedNotSaved: true, readBack(content) {
+    writes.push(structuredClone(content));
+    importIntoEditor(content);
+  } });
+  run.request.blocks = parseNote('> 📋 **可以这样说：**\n> [示例😀](https://example.com)\n\n![[photo.png]]', 'note').blocks;
+  const session: DraftSaveSession = {};
+  const save = () => saveDraft(run.bridge, run.request, () => undefined, undefined, session);
+  await assert.rejects(save, /503/);
+  assert.equal(session.resumable, true);
+  await save();
+  assert.equal(run.uploads(), 1);
+  assert.equal(writes.length, 3);
+  for (const write of writes) {
+    assert.deepEqual(write.blocks[0]?.inline_style_ranges, [{ offset: 2, length: 6, style: 'Bold' }]);
+    assert.deepEqual(write.blocks[0]?.entity_ranges, [{ key: 0, offset: 9, length: 3 }]);
+  }
+  assert.deepEqual(writes[2]?.blocks[1]?.entity_ranges, [{ key: 1, offset: 0, length: 1 }]);
+  assert.equal(session.seedContent?.blocks[0]?.inline_style_ranges[0]?.offset, 3);
+});
+
+for (const failFinal of [false, true]) {
+  test(`${failFinal ? 'final' : 'pre-upload'} format mismatch identifies source even across images and preserves the draft`, async t => {
+    fastPolling(t);
+    const run = resumableBrowser({ readBack(content, final) {
+      importIntoEditor(content);
+      if (final === failFinal) content.blocks.find(block => block.type === 'blockquote')!.inline_style_ranges[0]!.offset++;
+    } });
+    run.request.blocks = parseNote('---\ntags: []\n---\n# 标题\n\n![[photo.png]]\n\n> 📋 **可以这样说：**\n> 下一行有 token 和 HTTP 404', 'note').blocks;
+    const session: DraftSaveSession = {};
+    const logs: unknown[] = [];
+    await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined, (event, detail) => logs.push([event, detail]), session), (error: unknown) => {
+      assert.ok(error instanceof FormattingMismatchError);
+      assert.match(error.message, /原文第 8 行起，加粗范围与 X 草稿不一致/);
+      assert.match(error.message, /📋 可以这样说：↵下一行/);
+      assert.match(error.message, /原文加粗 「可以这样说：」\n草稿加粗 「以这样说：↵」/);
+      assert.equal(error.draftUrl, 'https://x.com/compose/articles/edit/123');
+      assert.doesNotMatch(error.message, /超时|继续当前草稿/);
+      assert.deepEqual(classifyDiagnosticError(error), { code: 'formatting_mismatch', reason: '草稿文字样式或链接与原文不一致' });
+      return true;
+    });
+    assert.equal(run.uploads(), failFinal ? 1 : 0);
+    assert.equal(session.resumable, false);
+    assert.doesNotMatch(JSON.stringify(logs), /下一行|可以这样说/);
+  });
 }
 
 test('uncertain native upload continues in the same draft without resubmitting the file', async t => {

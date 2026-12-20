@@ -7,6 +7,7 @@ import { CoverPicker } from './cover-picker';
 import { CoverCropModal } from './cover-crop-modal';
 import type { CoverSelection } from './cover-selection';
 import type { DraftSaveSession } from '../browser/x-draft';
+import { FormattingMismatchError } from '../browser/formatting';
 
 export class DraftModal extends Modal {
   private saving = false;
@@ -132,11 +133,18 @@ export class DraftModal extends Modal {
           const message = `保存未完成：${error instanceof Error ? error.message : String(error)}`;
           if (this.closed) new Notice(message, 6000);
           else {
-            status.setText(message);
-            const recovery = message.match(/https:\/\/x\.com\/compose\/articles\/edit\/\d+/)?.[0];
+            const mismatch = error instanceof FormattingMismatchError;
+            const recovery = mismatch ? error.draftUrl : message.match(/https:\/\/x\.com\/compose\/articles\/edit\/\d+/)?.[0];
+            if (mismatch) {
+              status.empty();
+              status.createEl('strong', { text: `保存已停止。${error.heading}` });
+              const comparison = status.createDiv({ cls: 'mxp-format-comparison' });
+              for (const row of error.details) comparison.createDiv({ text: row });
+            } else status.setText(message);
             if (recovery) {
               status.createEl('p').createEl('a', { text: '打开已创建的草稿检查', href: recovery, attr: { target: '_blank', rel: 'noopener noreferrer' } });
-              status.createEl('p', { text: this.session.resumable
+              if (mismatch) status.createEl('p', { text: '请先检查 X 草稿。若要修改原文，请关闭此窗口，修改后重新保存到新草稿。' });
+              else status.createEl('p', { text: this.session.resumable
                 ? '已保留本次进度。保持此窗口和 X 草稿页打开，点击继续会核对已上传图片，再接着完成当前草稿。'
                 : '本次进度无法安全续传，请先检查已有草稿。' });
             }

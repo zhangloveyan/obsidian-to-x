@@ -161,8 +161,9 @@ function addLink(block: TextBlock, url: string, offset: number, length: number):
 }
 
 /** Unsupported inline syntax returns null so its original Markdown stays intact. */
-function nativeInline(tokens: Token[], kind: TextKind): ContentBlock[] | null {
+function nativeInline(inline: Token | undefined, kind: TextKind, lineNumbers: number[]): ContentBlock[] | null {
   const blocks: ContentBlock[] = [];
+  let line = inline?.map?.[0];
   const activeStyles: TextStyle['style'][] = [];
   const activeLinks: string[] = [];
   let current = textBlock(kind);
@@ -170,13 +171,17 @@ function nativeInline(tokens: Token[], kind: TextKind): ContentBlock[] | null {
   const styleNames: Record<string, TextStyle['style']> = { strong: 'Bold', em: 'Italic', s: 'Strikethrough' };
   const append = (value: string): void => {
     if (!value) return;
+    if (current.sourceLine === undefined && line !== undefined && value.trim()) {
+      const source = lineNumbers[line];
+      if (source !== undefined) current.sourceLine = source + 1;
+    }
     const offset = current.text.length;
     current.text += value;
     for (const style of new Set(activeStyles)) addStyle(current, style, offset, value.length);
     const url = activeLinks.at(-1);
     if (url) addLink(current, url, offset, value.length);
   };
-  for (const token of tokens) {
+  for (const token of inline?.children ?? []) {
     const name = token.type.replace(/_(open|close)$/, '');
     const style = styleNames[name];
     if (style && token.nesting) {
@@ -194,6 +199,7 @@ function nativeInline(tokens: Token[], kind: TextKind): ContentBlock[] | null {
       case 'softbreak':
       case 'hardbreak':
         append('\n');
+        if (line !== undefined) line++;
         break;
       case 'link_open': {
         const url = token.attrGet('href');
@@ -231,7 +237,7 @@ function matchingClose(tokens: Token[], start: number): number {
   return start;
 }
 
-function nativeList(tokens: Token[], start: number, end: number): ContentBlock[] | null {
+function nativeList(tokens: Token[], start: number, end: number, lineNumbers: number[]): ContentBlock[] | null {
   const opener = tokens[start];
   const kind = opener?.type === 'ordered_list_open' ? 'ordered-list-item' : 'unordered-list-item';
   const firstNumber = Number(opener?.attrGet('start') ?? 1);
@@ -246,7 +252,7 @@ function nativeList(tokens: Token[], start: number, end: number): ContentBlock[]
     for (let paragraph = index + 1; paragraph < itemEnd; paragraph += 3) {
       if (tokens[paragraph]?.type !== 'paragraph_open' || tokens[paragraph + 1]?.type !== 'inline'
         || tokens[paragraph + 2]?.type !== 'paragraph_close') return null;
-      const blocks = nativeInline(tokens[paragraph + 1]?.children ?? [], paragraphs ? 'unstyled' : kind);
+      const blocks = nativeInline(tokens[paragraph + 1], paragraphs ? 'unstyled' : kind, lineNumbers);
       if (!blocks) return null;
       item.push(...blocks);
       paragraphs++;
@@ -270,12 +276,12 @@ function nativeList(tokens: Token[], start: number, end: number): ContentBlock[]
   }));
 }
 
-function nativeQuote(tokens: Token[], start: number, end: number): ContentBlock[] | null {
+function nativeQuote(tokens: Token[], start: number, end: number, lineNumbers: number[]): ContentBlock[] | null {
   const blocks: ContentBlock[] = [];
   for (let index = start + 1; index < end; index += 3) {
     if (tokens[index]?.type !== 'paragraph_open' || tokens[index + 1]?.type !== 'inline'
       || tokens[index + 2]?.type !== 'paragraph_close') return null;
-    const paragraph = nativeInline(tokens[index + 1]?.children ?? [], 'blockquote');
+    const paragraph = nativeInline(tokens[index + 1], 'blockquote', lineNumbers);
     if (!paragraph) return null;
     blocks.push(...paragraph);
   }
@@ -392,11 +398,11 @@ export function parseNote(markdown: string, filename: string): ParsedNote {
     if (!token) continue;
     const end = token.nesting === 1 ? matchingClose(tokens, index) : index;
     let native: ContentBlock[] | null = null;
-    if (token.type === 'paragraph_open') native = nativeInline(tokens[index + 1]?.children ?? [], 'unstyled');
+    if (token.type === 'paragraph_open') native = nativeInline(tokens[index + 1], 'unstyled', lineNumbers);
     else if (token.type === 'heading_open') {
-      native = nativeInline(tokens[index + 1]?.children ?? [], token.tag === 'h1' ? 'header-one' : 'header-two');
-    } else if (token.type === 'ordered_list_open' || token.type === 'bullet_list_open') native = nativeList(tokens, index, end);
-    else if (token.type === 'blockquote_open') native = nativeQuote(tokens, index, end);
+      native = nativeInline(tokens[index + 1], token.tag === 'h1' ? 'header-one' : 'header-two', lineNumbers);
+    } else if (token.type === 'ordered_list_open' || token.type === 'bullet_list_open') native = nativeList(tokens, index, end, lineNumbers);
+    else if (token.type === 'blockquote_open') native = nativeQuote(tokens, index, end, lineNumbers);
     if (native) blocks.push(...native);
     else if (containsImage(tokens.slice(index, end + 1))) {
       throw imageError(tokens.slice(index, end + 1), sourceLines, lineNumbers);
@@ -412,7 +418,7 @@ function validateRange(text: string, range: Pick<TextLink, 'offset' | 'length'>)
   if (!Number.isInteger(range.offset) || !Number.isInteger(range.length) || range.offset < 0 || range.length <= 0
     || range.offset + range.length > text.length) throw new Error('Invalid text formatting range.');
   for (const boundary of [range.offset, range.offset + range.length]) {
-    // A range must contain an entire code point, even though X counts UTF-16 units.
+    // Local UTF-16 offsets must land on complete code point boundaries.
     const current = text.charCodeAt(boundary), previous = text.charCodeAt(boundary - 1);
     if (current >= 0xdc00 && current <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) throw new Error('Invalid text formatting range: split Unicode character.');
   }
@@ -437,7 +443,7 @@ function normalizedLinks(block: TextBlock): TextLink[] {
   return normalized;
 }
 
-/** Convert to the observed X article DraftJS wire format. Offsets use UTF-16. */
+/** Build a local DraftJS snapshot with UTF-16 offsets for editor verification. */
 export function serializeContent(blocks: ContentBlock[], media: Map<string, UploadedMedia>): XContent {
   const content: XContent = { blocks: [], entity_map: [] };
   const addEntity = (type: string, mutability: string, data: Record<string, unknown>): number => {

@@ -3,8 +3,9 @@ import { serializeContent } from '../content/article';
 import type { BrowserBridge, DiagnosticSink, DraftRequest, DraftResult, MediaAsset, Progress, UploadedMedia, XContent } from '../model';
 import { DraftMediaPendingError, openArticleList, PageChangedError, PageOperationError, ResumeRejectedError, runPage, verifyInjectedMedia, waitFor } from './x-page';
 import { uploadArticleMedia, verifyUploadBody, type MediaUploadSession } from './media-upload';
-import { verifyContent, verifyDraft, verifyMutation } from './x-protocol';
+import { toXContentState, verifyContent, verifyDraft, verifyMutation } from './x-protocol';
 import type { DraftSnapshot } from './x-protocol';
+import { FormattingMismatchError } from './formatting';
 
 // X's internal web operations are not a public API. Reload verification below
 // is mandatory: a successful HTTP response alone is never a successful save.
@@ -38,7 +39,10 @@ function rememberContent(snapshot: DraftSnapshot): XContent {
 function assertUnchangedContent(snapshot: DraftSnapshot, session: DraftSaveSession): void {
   for (const expected of [session.knownContent, session.submittedContent]) {
     if (!expected) continue;
-    try { verifyContent(expected, snapshot.content); return; } catch { /* Try a content mutation whose response may have been lost. */ }
+    try { verifyContent(expected, snapshot.content); return; } catch (error) {
+      // Only the submitted snapshot is guaranteed to follow the source order.
+      if (expected === session.submittedContent && error instanceof FormattingMismatchError) throw error;
+    }
   }
   throw new ResumeRejectedError('X 草稿正文已改变或无法核对，已停止继续保存以保护当前内容；请先检查草稿后另存。');
 }
@@ -94,6 +98,10 @@ async function mutate(bridge: BrowserBridge, article: string, kind: keyof typeof
   verifyMutation(result, operation.label);
 }
 
+function writeContent(bridge: BrowserBridge, article: string, content: XContent, diagnostic: DiagnosticSink): Promise<void> {
+  return mutate(bridge, article, 'content', { article_entity: article, content_state: toXContentState(content) }, diagnostic);
+}
+
 function requestedAssets(request: DraftRequest): MediaAsset[] {
   if (!request.title.trim()) throw new Error('文章标题不能为空。');
   if (!request.blocks.length) throw new Error('文章正文不能为空。');
@@ -139,7 +147,7 @@ async function reloadDraft(bridge: BrowserBridge, draft: DraftResult, verify?: (
     } catch (error) {
       // Only missing image hydration/binding is transient. Identity conflicts,
       // extra images and malformed content must stop before final mutations.
-      if (error instanceof DraftMediaPendingError || error instanceof ResumeRejectedError) throw error;
+      if (error instanceof DraftMediaPendingError || error instanceof ResumeRejectedError || error instanceof FormattingMismatchError) throw error;
       throw new PageOperationError(error instanceof Error ? error.message : String(error));
     }
     return snapshot;
@@ -241,7 +249,7 @@ export async function saveDraft(bridge: BrowserBridge, request: DraftRequest, pr
           if (session.knownContent) {
             try { verifyContent(seed, session.knownContent); alreadyEmpty = true; } catch { /* The article has text to prepare. */ }
           }
-          if (!alreadyEmpty) await mutate(bridge, draft.id, 'content', { article_entity: draft.id, content_state: seed }, note);
+          if (!alreadyEmpty) await writeContent(bridge, draft.id, seed, note);
         } else {
           const current = await runPage<DraftSnapshot>(bridge, { kind: 'read', id: draft.id });
           assertUnchangedContent(current, session);
@@ -251,7 +259,7 @@ export async function saveDraft(bridge: BrowserBridge, request: DraftRequest, pr
             // Retrying the initial save is safe only while the original draft
             // is still entirely empty and no native upload has started.
             assertEmptyDraft(current);
-            await mutate(bridge, draft.id, 'content', { article_entity: draft.id, content_state: seed }, note);
+            await writeContent(bridge, draft.id, seed, note);
           }
         }
         // Read after reload even when an uncertain response already produced
@@ -299,7 +307,7 @@ export async function saveDraft(bridge: BrowserBridge, request: DraftRequest, pr
     await mutate(bridge, draft.id, 'title', { articleEntityId: draft.id, title: request.title }, note);
     stage('save-content');
     session.submittedContent = structuredClone(content);
-    await mutate(bridge, draft.id, 'content', { article_entity: draft.id, content_state: content }, note);
+    await writeContent(bridge, draft.id, content, note);
     if (cover) {
       stage('save-cover');
       await mutate(bridge, draft.id, 'cover', { articleEntityId: draft.id, coverMedia: { media_id: cover.id, media_category: cover.category } }, note);
@@ -320,9 +328,16 @@ export async function saveDraft(bridge: BrowserBridge, request: DraftRequest, pr
     progress('草稿已保存并核对。');
     return draft;
   } catch (error) {
+    note('failure', { stage: phase, elapsedMs: Date.now() - started, code: error instanceof PageChangedError ? 'page-changed' : 'save-failed', draftCreated: draft !== undefined });
+    if (error instanceof FormattingMismatchError) {
+      session.resumable = false;
+      // Until the final write, verification compares only the non-image body.
+      const final = phase === 'verify-draft' || (phase === 'resume-draft' && session.media);
+      const block = (final ? request.blocks : request.blocks.filter(block => block.type !== 'image'))[error.blockIndex];
+      throw new FormattingMismatchError(error.blockIndex, error.reason, error.details, block?.type === 'text' ? block.sourceLine : undefined, draft?.url);
+    }
     session.resumable = !(error instanceof ResumeRejectedError) && Boolean(session.seedContent || session.mediaUpload);
     const detail = error instanceof Error ? error.message : String(error);
-    note('failure', { stage: phase, elapsedMs: Date.now() - started, code: error instanceof PageChangedError ? 'page-changed' : 'save-failed', draftCreated: draft !== undefined });
     throw new Error(`${detail}${draft ? session.resumable
       ? `\n保存进度已保留，可继续当前草稿：${draft.url}`
       : `\n已创建的草稿可在此恢复，请先检查后再重试：${draft.url}` : ''}`);

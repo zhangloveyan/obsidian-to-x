@@ -1,4 +1,5 @@
 import type { App } from 'obsidian';
+import { FormattingMismatchError } from './browser/formatting';
 
 type Detail = string | number | boolean | null;
 interface Entry { time: string; event: string; details: Record<string, Detail>; }
@@ -31,6 +32,7 @@ function safeDetails(input: Record<string, Detail>): Record<string, Detail> {
 
 /** Error messages can contain article data or credentials; only return known categories. */
 export function classifyDiagnosticError(error: unknown): { code: string; reason: string; httpStatus?: number; count?: number } {
+  if (error instanceof FormattingMismatchError) return { code: 'formatting_mismatch', reason: '草稿文字样式或链接与原文不一致' };
   let message = '';
   try { message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''; } catch { /* Do not inspect arbitrary error objects. */ }
   const createCount = /未找到唯一的新建文章入口（找到 (\d+) 个）/.exec(message)?.[1]
