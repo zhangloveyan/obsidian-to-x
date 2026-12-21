@@ -14,12 +14,18 @@ class Control {
   display = 'block';
   visibility = 'visible';
   draftAncestor = false;
+  hasFilter = false;
+  icon = '';
+  excluded = false;
+  get parentElement() { return { querySelector: () => this.hasFilter ? {} : null }; }
+  querySelector(selector: string) { return this.icon && selector === `svg[data-icon="${this.icon}"]` ? {} : null; }
   constructor(readonly tagName: 'BUTTON' | 'A' | 'DIV', readonly textContent = '', readonly attributes: Record<string, string> = {}) {}
   getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
   getBoundingClientRect() { return { width: this.width, height: this.height, top: this.top, bottom: this.top + this.height }; }
   closest(selector: string) {
-    assert.equal(selector, 'a[href*="/articles/edit/"]');
-    return this.draftAncestor ? {} : null;
+    if (selector.includes('aria-hidden')) return this.attributes['aria-hidden'] === 'true' || 'inert' in this.attributes ? {} : null;
+    return this.draftAncestor || this.excluded || this.tagName === 'A' || this.attributes['aria-disabled'] === 'true' ||
+      this.attributes['aria-haspopup'] || this.attributes['data-slot'] === 'xds-menu-trigger' ? {} : null;
   }
   click(): void { this.clicked++; }
 }
@@ -31,9 +37,11 @@ const compiled = (async () => {
   return module.exports.createArticleDraft.toString();
 })();
 
-async function create(controls: Control[], location = { hostname: 'x.com', pathname: '/compose/articles' }) {
+async function create(controls: Control[], location = { hostname: 'x.com', pathname: '/compose/articles' }, loading = false) {
   const document = {
+    querySelector(selector: string) { return selector === 'main' && !loading ? {} : null; },
     querySelectorAll(selector: string) {
+      if (selector.includes('progressbar')) return [];
       if (selector === 'main button, main [role="button"]') {
         return controls.filter(control => control.inMain && (control.tagName === 'BUTTON' || control.getAttribute('role') === 'button'));
       }
@@ -43,7 +51,7 @@ async function create(controls: Control[], location = { hostname: 'x.com', pathn
   };
   const context = createContext({ location, document, getComputedStyle: (control: Control) => ({ display: control.display, visibility: control.visibility }) });
   // Execute the emitted function in a fresh page realm with no host closures.
-  return runInContext(`(${await compiled})()`, context) as { previous: string[] };
+  return runInContext(`(${await compiled})()`, context) as { previous: string[]; method: string };
 }
 
 const createButton = (text = '') => new Control('BUTTON', text, { 'aria-label': 'create' });
@@ -67,9 +75,9 @@ test('serialized create action uses the observed label regardless of visible lan
   }
 });
 
-test('translated text, unknown labels, compose links and SVG-only controls cannot create an article', async () => {
+test('unknown labels, compose links and arbitrary SVG controls cannot create an article', async () => {
   const controls = [
-    ...['Create', '撰写', 'Créer', '新規', '글 작성'].map(text => new Control('BUTTON', text)),
+    ...['Create', 'Créer', '新規', '글 작성'].map(text => new Control('BUTTON', text)),
     new Control('BUTTON', 'Write', { 'aria-label': 'compose' }),
     new Control('BUTTON', '', { 'aria-label': '创建' }),
     new Control('BUTTON', '', { 'aria-label': 'Create' }),
@@ -79,8 +87,49 @@ test('translated text, unknown labels, compose links and SVG-only controls canno
   const iconOnly = new Control('BUTTON');
   Object.assign(iconOnly, { querySelectorAll: () => [{ getAttribute: () => 'M0 0h24v24' }] });
   controls.push(iconOnly);
-  await assert.rejects(() => create(controls), /未找到新建文章入口.*等待/);
+  await assert.rejects(() => create(controls), /文章列表已打开.*未找到新建文章入口/);
+  await assert.rejects(() => create([], undefined, true), /文章列表尚未加载完成/);
   assert.ok(controls.every(control => control.clicked === 0));
+});
+
+function articleIcon(text = '') {
+  const control = new Control('BUTTON', text, { 'data-slot': 'xds-button' });
+  control.icon = 'icon-edit-plus';
+  return control;
+}
+
+test('the article icon wins over old create and write controls in any locale', async () => {
+  for (const text of ['撰写', '撰寫', 'Write', 'Rédiger', '記事を書く', '글 작성', 'كتابة', '']) {
+    const header = articleIcon(text);
+    header.hasFilter = true;
+    const menu = new Control('BUTTON', '草稿', { 'data-slot': 'xds-menu-trigger', 'aria-haspopup': 'menu' });
+    const side = new Control('BUTTON', text, { 'data-slot': 'xds-button' });
+    const legacy = createButton();
+    const row = articleIcon(text); row.excluded = true;
+    const result = await create([menu, side, row, legacy, header]);
+    assert.equal(result.method, 'icon');
+    assert.deepEqual([menu.clicked, side.clicked, row.clicked, legacy.clicked, header.clicked], [0, 0, 0, 0, 1]);
+  }
+});
+
+test('ambiguous icons stop before falling back, menu and disabled controls are never selected', async () => {
+  const a = articleIcon(), b = articleIcon(), legacy = createButton();
+  await assert.rejects(create([a, b, legacy]), /MXP_CREATE_AMBIGUOUS/);
+  assert.deepEqual([a.clicked, b.clicked, legacy.clicked], [0, 0, 0]);
+  a.attributes['aria-haspopup'] = 'menu';
+  b.attributes.inert = '';
+  assert.equal((await create([a, b, legacy])).method, 'create');
+  assert.deepEqual([a.clicked, b.clicked, legacy.clicked], [0, 0, 1]);
+});
+
+test('Chinese text fallback resolves the filter group even on a narrow layout', async () => {
+  for (const label of ['撰写', '撰寫']) {
+    const panel = new Control('BUTTON', label);
+    const header = new Control('BUTTON', '', { 'aria-label': label });
+    header.hasFilter = true;
+    assert.equal((await create([panel, header])).method, 'label');
+    assert.deepEqual([panel.clicked, header.clicked], [0, 1]);
+  }
 });
 
 test('multiple usable create buttons are rejected before any click', async () => {

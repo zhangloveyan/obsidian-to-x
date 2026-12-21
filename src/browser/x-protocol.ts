@@ -1,4 +1,6 @@
 import type { XContent } from '../model';
+import type { RenderedMarkdown } from './x-lexical';
+import { markdownPreview, tableSource } from '../content/article';
 import { linkMismatch, styleMismatch, type EntitySignature } from './formatting';
 
 type RecordValue = Record<string, unknown>;
@@ -130,7 +132,10 @@ function comparable(content: unknown): ComparableBlock[] {
     }
     if (type === 'atomic' && signatures.length === 0) throw new Error('原子段落缺少图片、代码或表格。');
     signatures.sort((a, b) => a[0] - b[0] || a[1] - b[1] || JSON.stringify(a).localeCompare(JSON.stringify(b)));
-    return { type, text, styles: coverage.map(styles => [...styles].sort().join(',')), entities: signatures };
+    // X saves an isolated unformatted line break as an empty paragraph.
+    // Preserve its position and all breaks inside text or code.
+    const blank = type === 'unstyled' && /^\r?\n$/.test(text) && !signatures.length && coverage.every(styles => !styles.size);
+    return { type, text: blank ? '' : text, styles: blank ? [] : coverage.map(styles => [...styles].sort().join(',')), entities: signatures };
   });
   // Draft appends an empty caret paragraph after atomic blocks.
   while (blocks.length > 1) {
@@ -142,9 +147,56 @@ function comparable(content: unknown): ComparableBlock[] {
   return blocks;
 }
 
-/** Editor keys and emoji decorations may change; content and formatting may not. */
-export function verifyContent(expected: XContent, actual: unknown): void {
+export interface ContentCheck {
+  phase: 'import' | 'protect' | 'review';
+  renderedMarkdown?: RenderedMarkdown[];
+  warnings?: Set<string>;
+  sourceLines?: Array<number | undefined>;
+}
+
+function extraAutoLink([start, end, kind, url]: EntitySignature, original: ComparableBlock): boolean {
+  return kind === 'LINK' && typeof url === 'string' && /^https?:\/\/[^\s]+$/i.test(url) &&
+    url === original.text.slice(start, end) && !original.entities.some(([a, b]) => a < end && b > start);
+}
+
+function lostMarker(before: string, after: string): boolean {
+  return /^\d{1,9}\. \S/.test(before) && before.slice(before.indexOf(' ') + 1) === after;
+}
+
+function tableWarning(index: number): string {
+  return '请检查第 ' + index + ' 张表格中的编号。';
+}
+
+/** Keep link targets and inline markup intact. An ordered-list prefix can
+ * disappear when Lexical serializes its list nodes, never change its value. */
+function sameTable(before: string, after: string, index: number, check?: ContentCheck): boolean {
+  const a = tableSource(before), b = tableSource(after);
+  if (!a || !b || a.rows.length !== b.rows.length || JSON.stringify(a.alignment) !== JSON.stringify(b.alignment)) return false;
+  let dropped = false;
+  for (const [row, cells] of a.rows.entries()) {
+    const current = b.rows[row];
+    if (!current || current.length !== cells.length) return false;
+    for (const [col, text] of cells.entries()) {
+      if (text === current[col]) continue;
+      if (!check || !row || !lostMarker(text, current[col]!)) return false;
+      dropped = true;
+    }
+  }
+  if (dropped) check?.warnings?.add(tableWarning(index));
+  return true;
+}
+
+/** A review must check all remaining text, links, code and images even if it
+ * has already found a recoverable formatting difference. */
+export function verifyContent(expected: XContent, actual: unknown, check?: ContentCheck): void {
+  if (check?.renderedMarkdown?.length) {
+    // Also compare with the original: a lost prefix in the saved Markdown
+    // must not conceal an edited number in the live list.
+    const issue = markdownIssue(expected, check.renderedMarkdown, check);
+    if (issue) throw new Error(issue);
+  }
   const left = comparable(expected), right = comparable(actual);
+  let tables = 0;
   if (left.length !== right.length) throw new Error(`正文段落数量不一致：${left.length} / ${right.length}。`);
   for (let index = 0; index < left.length; index++) {
     const before = left[index], after = right[index];
@@ -153,9 +205,21 @@ export function verifyContent(expected: XContent, actual: unknown): void {
     if (before.type !== after.type) throw new Error(`${label}类型不一致。`);
     if (before.text !== after.text) throw new Error(`${label}完整文字不一致。`);
     const position = before.styles.findIndex((style, i) => style !== after.styles[i]);
-    if (position >= 0) throw styleMismatch(index, before.text, before.styles, after.styles, position);
+    if (position >= 0) {
+      if (!check || check.phase === 'protect') throw styleMismatch(index, before.text, before.styles, after.styles, position);
+      const line = check.sourceLines?.[index];
+      const where = line ? '原文第 ' + line + ' 行附近' : '正文第 ' + (index + 1) + ' 段';
+      check.warnings?.add('请检查' + where + '的文字样式。');
+    }
+    if (before.type !== 'atomic') after.entities = after.entities.filter(entity => !extraAutoLink(entity, before));
     for (let i = 0; i < Math.max(before.entities.length, after.entities.length); i++) {
       const expected = before.entities[i], actual = after.entities[i];
+      if (expected?.[2] === 'MARKDOWN' && typeof expected[3] === 'string') {
+        if (markdownPreview(expected[3])?.kind === 'table') tables++;
+        if (actual?.[2] === 'MARKDOWN' && typeof actual[3] === 'string' &&
+            expected[0] === actual[0] && expected[1] === actual[1] &&
+            expected[3] !== actual[3] && sameTable(expected[3], actual[3], tables, check)) continue;
+      }
       if (JSON.stringify(expected) === JSON.stringify(actual)) continue;
       if (before.type !== 'atomic' && (!expected || expected[2] === 'LINK') && (!actual || actual[2] === 'LINK')) {
         throw linkMismatch(index, before.text, expected, actual);
@@ -169,17 +233,115 @@ export interface DraftSnapshot {
   url: string;
   id: string | null;
   documentId?: string;
-  upload?: { state: 'submitted' | 'rejected' | 'missing' };
+  editorKind?: 'lexical' | 'draft-js';
+  readIssue?: string;
+  pendingReason?: 'record_pending' | 'body_pending' | 'cover_pending' | 'media_pending';
+  renderedMarkdown?: RenderedMarkdown[];
+  batchSupported?: boolean;
+  previewsReady?: boolean;
+  upload?: {
+    state: 'submitted' | 'rejected' | 'missing';
+    /** Native upload IDs in input File order, never album or completion order. */
+    fileIds?: Array<string | null>;
+  };
   content: unknown | null;
   editorProbe?: { candidates: number; candidatesWithFiber: number; draftEditors: number; hasEditableContent: boolean };
   titleInputs: string[];
-  saved: { title: string; cover: string | null; media: string[] } | null;
+  saved: { title: string; cover: string | null; media: string[]; contentState?: unknown } | null;
 }
 
-export function verifyDraft(snapshot: DraftSnapshot, id: string, title: string, content: XContent, cover: string | null): void {
+/** Read Markdown in block order. X can reorder the entity map after uploading. */
+export function markdownIssue(body: XContent, rendered: RenderedMarkdown[], source?: ContentCheck): string | undefined {
+  const entities = new Map(body.entity_map.map(item => [String(item.key), item.value]));
+  const sources = body.blocks.flatMap(block => block.type === 'atomic' ?
+    block.entity_ranges.map(range => entities.get(String(range.key))).filter(item => item?.type === 'MARKDOWN') : []);
+  if (rendered.length !== sources.length) return 'X 编辑器已加载，表格或代码块的数量与草稿记录不一致。';
+  let tables = 0, codes = 0;
+  for (const [index, actual] of rendered.entries()) {
+    const raw = sources[index]?.data.markdown;
+    const expected = typeof raw === 'string' ? markdownPreview(raw) : undefined;
+    if (actual.kind === 'embed') {
+      if (expected?.kind === 'table') tables++;
+      if (expected?.kind === 'code') codes++;
+      continue;
+    }
+    if (actual.kind === 'code') {
+      codes++;
+      const text = actual.text.replace(/\r\n?/g, '\n');
+      if (expected?.kind !== 'code' || (text !== expected.text && text !== expected.text + '\n')) {
+        return `X 编辑器中第 ${codes} 个代码块与草稿记录不一致。`;
+      }
+      continue;
+    }
+    tables++;
+    const prefix = `X 编辑器中第 ${tables} 张表格`;
+    if (expected?.kind !== 'table' || expected.rows.length !== actual.rows.length) return prefix + '的行数或类型与草稿记录不一致。';
+    for (const [row, cells] of expected.rows.entries()) {
+      const shown = actual.rows[row];
+      if (!shown || cells.length !== shown.length) return prefix + `第 ${row + 1} 行的列数与草稿记录不一致。`;
+      const column = cells.findIndex((cell, i) => {
+        const value = shown[i]!;
+        if (cell === value) return false;
+        // Live Lexical lists keep the marker outside the serialized cell.
+        // Only the comparison with the original can prove its actual number.
+        if (row && !source && lostMarker(value, cell)) return false;
+        if (row && lostMarker(cell, value)) {
+          source?.warnings?.add(tableWarning(tables));
+          return false;
+        }
+        return true;
+      });
+      if (column >= 0) return prefix + `第 ${row + 1} 行第 ${column + 1} 列与草稿记录不一致。`;
+    }
+  }
+}
+
+/** Saved ranges use code points. Restore editor offsets for comparisons and
+ * for the original-line excerpts shown when a link or style differs. */
+export function savedContent(raw: unknown): unknown {
+  const body = object(raw, '草稿正文');
+  const blocks = list(body.blocks, '段落').map(item => {
+    const block = object(item, '段落');
+    const text = string(block.text, '正文文字');
+    const units = [0];
+    for (const character of text) units.push(units[units.length - 1]! + character.length);
+    const convert = (item: unknown) => {
+      const range = object(item, '文字范围');
+      const [start, end] = bounds(range, text);
+      if (units[start] === undefined || units[end] === undefined) throw new Error('草稿文字范围无效。');
+      return { ...range, offset: units[start], length: units[end] - units[start] };
+    };
+    return {
+      key: block.key, type: block.type, text, data: {},
+      entity_ranges: list(block.entityRanges ?? block.entity_ranges, '实体范围').map(convert),
+      inline_style_ranges: list(block.inlineStyleRanges ?? block.inline_style_ranges, '样式范围').map(convert),
+    };
+  });
+  return { blocks, entity_map: body.entityMap ?? body.entity_map };
+}
+
+/** Only allow the saved-record path on a proven fresh page without a live
+ * editor. A mounted editor, conflicting input or ambiguous page always wins. */
+export function verifyDraft(snapshot: DraftSnapshot, id: string, title: string, content: XContent, cover: string | null, previousDocument?: string, review?: ContentCheck): 'editor' | 'record' {
   if (snapshot.id !== id) throw new Error('浏览器已离开本次草稿。');
-  if (!snapshot.saved || snapshot.saved.title !== title || !snapshot.titleInputs.includes(title)) throw new Error('刷新后的完整标题不一致。');
-  if (snapshot.saved.cover !== cover) throw new Error('刷新后的封面不一致。');
-  verifyContent(content, snapshot.content);
-  if (contentMediaIds(content).some(id => !snapshot.saved?.media.includes(id))) throw new Error('正文图片没有完整绑定到草稿。');
+  const { saved, editorProbe } = snapshot;
+  if (snapshot.readIssue) throw new Error(snapshot.readIssue);
+  if (!saved) throw new Error('X 尚未返回这篇草稿的保存记录。');
+  const fromRecord = snapshot.content === null;
+  if (fromRecord) {
+    if (!previousDocument || !snapshot.documentId || previousDocument === snapshot.documentId ||
+        !saved.contentState || !editorProbe || editorProbe.draftEditors !== 0 || editorProbe.candidates > 1 || editorProbe.hasEditableContent) {
+      throw new Error('X 正文编辑器尚未加载，暂时无法核对完整草稿。');
+    }
+    if (snapshot.titleInputs.some(value => value && value !== title)) throw new Error('刷新后的完整标题不一致。');
+  } else if (!snapshot.titleInputs.includes(title)) throw new Error('刷新后的完整标题不一致。');
+  if (saved.title !== title) throw new Error('刷新后的完整标题不一致。');
+  if (saved.cover !== cover) throw new Error('刷新后的封面不一致。');
+  const check = review && { ...review, renderedMarkdown: snapshot.renderedMarkdown };
+  verifyContent(content, fromRecord ? savedContent(saved.contentState) : snapshot.content, check);
+  if (!fromRecord && saved.contentState) verifyContent(content, savedContent(saved.contentState), review);
+  const ids = new Set(contentMediaIds(content));
+  if ([...ids].some(id => !saved.media.includes(id))) throw new Error('正文图片没有完整绑定到草稿。');
+  if (saved.media.some(id => !ids.has(id) && id !== cover)) throw new Error('草稿中出现了未预期的图片，请检查已保存的草稿。');
+  return fromRecord ? 'record' : 'editor';
 }

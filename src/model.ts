@@ -7,16 +7,23 @@ export type ContentBlock =
   | { type: 'markdown'; markdown: string };
 export interface ParsedNote { title: string; body: string; blocks: ContentBlock[]; }
 export interface MediaAsset { source: string; name: string; mime: string; base64: string; }
-export interface UploadedMedia { id: string; localId: string; category: string; entityKey?: string; }
+export interface UploadedMedia {
+  id: string;
+  localId: string;
+  category: string;
+  entityKey?: string;
+  /** The saved server ID and category are portable across X editors. */
+  serverOnly?: boolean;
+}
 export interface XContent {
   blocks: Array<{ key: string; type: string; text: string; data: Record<string, unknown>; entity_ranges: Array<{ key: number; offset: number; length: number }>; inline_style_ranges: TextStyle[] }>;
   entity_map: Array<{ key: string; value: { type: string; mutability: string; data: Record<string, unknown> } }>;
 }
 export interface DraftRequest { title: string; blocks: ContentBlock[]; images: MediaAsset[]; cover?: MediaAsset; }
-export interface DraftResult { id: string; url: string; }
+export interface DraftResult { id: string; url: string; warning?: string; }
 export interface BrowserBridge {
-  evaluate<T>(expression: string): Promise<T>;
-  call(name: string, args: Record<string, unknown>): Promise<unknown>;
+  evaluate<T>(expression: string, timeoutMs?: number): Promise<T>;
+  call(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
   close(): Promise<void>;
 }
 export interface ConnectionSettings { nodePath: string; mcpPath: string; token: string; }

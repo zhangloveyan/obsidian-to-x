@@ -115,7 +115,7 @@ function fastPolling(t: TestContext): () => number {
   return () => now;
 }
 
-function simulatedUpload(options: { uploadError?: boolean; missingSavedMedia?: boolean; editorCounts?: readonly number[]; bindingDelayReads?: number; changedReloadBody?: boolean; missingReloadMetadata?: boolean; invalidReload?: 'identity' | 'extra' | 'format' } = {}) {
+function simulatedUpload(options: { uploadError?: boolean; recover?: boolean; missingSavedMedia?: boolean; editorCounts?: readonly number[]; bindingDelayReads?: number; changedReloadBody?: boolean; missingReloadMetadata?: boolean; invalidReload?: 'identity' | 'extra' | 'format' } = {}) {
   const request: DraftRequest = {
     title: 'Private title',
     blocks: [{ type: 'text', kind: 'unstyled', text: 'Private body', styles: [], links: [] }, ...Array.from({ length: 5 }, (_, index) => ({ type: 'image' as const, source: `private-source-${index}`, alt: '' }))],
@@ -141,7 +141,7 @@ function simulatedUpload(options: { uploadError?: boolean; missingSavedMedia?: b
       if (name === 'browser_press_key') keys.push(String(args.key));
       if (name === 'browser_navigate' && String(args.url).includes('/edit/')) {
         reloads++;
-        if (reloads === 2) for (const [index, image] of images.entries()) {
+        if (reloads === 2 && !finalContent) for (const [index, image] of images.entries()) {
           if (!options.missingReloadMetadata) image.id = `persisted-${index}`;
           image.key = `reloaded-${index}`;
           if (options.missingReloadMetadata) { image.localId = null; image.category = null; }
@@ -175,6 +175,12 @@ function simulatedUpload(options: { uploadError?: boolean; missingSavedMedia?: b
       result.saved!.cover = cover;
       result.titleInputs = [title];
       if (action.uploadId) result.upload = { state: options.uploadError ? 'rejected' : 'submitted' };
+      // Trigger recovery only on the full, post-confirmation read. A ready
+      // editor must skip this navigation and go directly to the final save.
+      if (options.recover && reloads === 1 && uploads && !action.uploadId && !title && !finalContent &&
+          uploads === request.images.length + (request.cover && !request.images.includes(request.cover) ? 1 : 0)) {
+        result.saved!.media = [];
+      }
       if (reloads === 2 && !finalContent) {
         editorReads++;
         if (options.missingSavedMedia || editorReads <= (options.bindingDelayReads ?? 0)) result.saved!.media = [];
@@ -191,22 +197,24 @@ function simulatedUpload(options: { uploadError?: boolean; missingSavedMedia?: b
   return { bridge, request, writes, keys, reloads: () => reloads, editorReads: () => editorReads, uploads: () => uploads, readsAtFinalWrite: () => readsAtFinalWrite };
 }
 
-test('native media are reloaded and reconciled before canonical final content writes', async t => {
+test('ready native media are reconciled in place with no intermediate navigation', async t => {
   fastPolling(t);
   const run = simulatedUpload();
   const events: Array<{ event: string; details: unknown }> = [];
   await saveDraft(run.bridge, run.request, () => undefined, (event, details) => events.push({ event, details }));
   assert.deepEqual(run.keys, [process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End']);
   assert.equal(run.uploads(), 5);
-  assert.equal(run.reloads(), 3);
+  assert.equal(run.reloads(), 2);
+  assert.equal(run.editorReads(), 0);
   assert.deepEqual(run.writes.map(write => write.operation), ['ArticleEntityUpdateContent', 'ArticleEntityUpdateTitle', 'ArticleEntityUpdateContent']);
   const seed = run.writes[0]!.variables.content_state as XContent;
   assert.equal(seed.blocks[0]?.text, 'Private body');
   assert.equal(seed.entity_map.length, 0);
   const finalWrite = run.writes.at(-1)!.variables.content_state as XContent;
   assert.equal(finalWrite.blocks[0]?.text, 'Private body');
-  assert.ok(JSON.stringify(finalWrite).includes('persisted-4'));
-  assert.ok(!JSON.stringify(finalWrite).includes('temporary-'));
+  assert.ok(JSON.stringify(finalWrite).includes('temporary-4'));
+  assert.ok(events.some(item => item.event === 'layout-state'));
+  assert.ok(!events.some(item => item.event === 'layout-retry'));
   assert.equal(events.filter(item => item.event === 'mutation-result').length, 3);
   assert.ok(!/Private|private-|cHJpdmF0ZQ|temporary-|persisted-|https/.test(JSON.stringify(events)));
 });
@@ -214,7 +222,7 @@ test('native media are reloaded and reconciled before canonical final content wr
 test('upload errors or missing bindings stop before final API writes and preserve recovery URL', async t => {
   fastPolling(t);
   for (const options of [{ uploadError: true }, { missingSavedMedia: true }]) {
-    const run = simulatedUpload(options);
+    const run = simulatedUpload({ ...options, recover: true });
     const events: unknown[] = [];
     await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined, (event, details) => events.push({ event, details })), /https:\/\/x\.com\/compose\/articles\/edit\/123/);
     assert.equal(run.writes.length, 1, 'only the seed body was submitted');
@@ -225,18 +233,21 @@ test('upload errors or missing bindings stop before final API writes and preserv
 test('reload waits for editor hydration or image binding without another upload', async t => {
   fastPolling(t);
   for (const [options, readyRead] of [[{ editorCounts: [0, 2, 5] }, 3], [{ bindingDelayReads: 3 }, 4]] as const) {
-    const run = simulatedUpload(options);
+    const run = simulatedUpload({ ...options, recover: true });
     await saveDraft(run.bridge, run.request, () => undefined);
     assert.equal(run.readsAtFinalWrite(), readyRead);
     assert.equal(run.uploads(), 5);
     assert.equal(run.reloads(), 3);
     assert.equal(run.writes.length, 3);
+    const finalWrite = run.writes.at(-1)!.variables.content_state as XContent;
+    assert.ok(JSON.stringify(finalWrite).includes('persisted-4'));
+    assert.ok(!JSON.stringify(finalWrite).includes('temporary-'));
   }
 });
 
-test('reload omissions retain previously observed metadata and keep all three reloads', async t => {
+test('recovery reload omissions retain previously observed metadata', async t => {
   fastPolling(t);
-  const run = simulatedUpload({ missingReloadMetadata: true });
+  const run = simulatedUpload({ recover: true, missingReloadMetadata: true });
   await saveDraft(run.bridge, run.request, () => undefined);
   assert.equal(run.uploads(), 5);
   assert.equal(run.reloads(), 3);
@@ -248,8 +259,8 @@ test('reload omissions retain previously observed metadata and keep all three re
 
 test('permanently missing editor images time out without final writes or reupload', async t => {
   fastPolling(t);
-  const run = simulatedUpload({ editorCounts: [0, 4] });
-  await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined), /等待草稿重新加载超时：图片数量不一致：预期 5 张，编辑器 4 张/);
+  const run = simulatedUpload({ recover: true, editorCounts: [0, 4] });
+  await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined), /等待图片排版超时：图片数量不一致：预期 5 张，编辑器 4 张/);
   assert.equal(run.uploads(), 5);
   assert.equal(run.reloads(), 2);
   assert.equal(run.writes.length, 1);
@@ -258,7 +269,7 @@ test('permanently missing editor images time out without final writes or reuploa
 test('reload identity conflicts, extra images and malformed content stop on the first read', async t => {
   fastPolling(t);
   for (const invalidReload of ['identity', 'extra', 'format'] as const) {
-    const run = simulatedUpload({ invalidReload });
+    const run = simulatedUpload({ recover: true, invalidReload });
     await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined), /指向不同来源|预期 5 张，编辑器 6 张|每个上传图片实体必须对应一张图片/);
     assert.equal(run.editorReads(), 1);
     assert.equal(run.uploads(), 5);
@@ -269,7 +280,7 @@ test('reload identity conflicts, extra images and malformed content stop on the 
 
 test('repeated body sources upload once and an independent cover is excluded from the final body', async t => {
   fastPolling(t);
-  const run = simulatedUpload();
+  const run = simulatedUpload({ recover: true });
   const body = run.request.images[0]!;
   run.request.blocks = [{ type: 'image', source: body.source, alt: '' }, { type: 'image', source: body.source, alt: '' }];
   run.request.images = [body];
@@ -287,7 +298,7 @@ test('repeated body sources upload once and an independent cover is excluded fro
 
 test('using a body image as cover preserves it without another native upload', async t => {
   fastPolling(t);
-  const run = simulatedUpload();
+  const run = simulatedUpload({ recover: true });
   run.request.cover = run.request.images[2];
   await saveDraft(run.bridge, run.request, () => undefined);
   assert.equal(run.uploads(), 5);
@@ -296,7 +307,7 @@ test('using a body image as cover preserves it without another native upload', a
 
 test('changed non-image body after upload reload prevents all final mutations', async t => {
   fastPolling(t);
-  const run = simulatedUpload({ changedReloadBody: true });
+  const run = simulatedUpload({ recover: true, changedReloadBody: true });
   const session: DraftSaveSession = {};
   await assert.rejects(() => saveDraft(run.bridge, run.request, () => undefined, undefined, session), /正文/);
   assert.equal(session.resumable, false);

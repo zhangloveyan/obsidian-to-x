@@ -1,4 +1,15 @@
 type Span = [start: number, end: number];
+
+/** Keep transport details in diagnostics. The modal provides the draft link and recovery action. */
+export function draftErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const reason = message.split(/\r?\n(?:保存进度已保留|已创建的草稿可在此恢复)/, 1)[0]!
+    .replace(/(^|[：:]\s*)\s*### Error\s*(?:Error:\s*)*/gi, '$1').replace(/^(?:Error:\s*)+/, '')
+    .split(/\s+at\s+(?:async\s+)?(?:[\w.<>$]+(?:\s+\(|:)|eval\b)|\r?\n### /, 1)[0]!
+    .replace(/^MXP_[A-Z_]+:\s*/, '').trim();
+  if (!reason || /^(?:TypeError|ReferenceError|SyntaxError):/.test(reason)) return '无法读取 X 编辑器，请查看问题日志。';
+  return reason;
+}
 export type EntitySignature = [start: number, end: number, kind: string, payload: unknown];
 
 /** The excerpt is for the local dialog only. Never log the article or link targets. */

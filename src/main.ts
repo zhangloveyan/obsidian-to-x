@@ -7,6 +7,7 @@ import { SetupModal } from './ui/setup';
 import { parseNote } from './content/article';
 import { loadImage } from './assets';
 import { connectBrowser, normalizeToken } from './browser/runtime';
+import { probeTabs } from './browser/article-tabs';
 import type { RuntimePaths } from './browser/discovery';
 import { saveDraft } from './browser/x-draft';
 import type { DraftSaveSession } from './browser/x-draft';
@@ -27,7 +28,7 @@ export default class MarkdownXPublisher extends Plugin {
   private connectionTest: { settings: ConnectionSettings; result: ConnectionTestState } | null = null;
 
   get diagnostics(): DiagnosticLog {
-    return this.diagnosticLog ??= new DiagnosticLog(this.app, this.manifest?.dir ?? `${this.app.vault.configDir ?? '.obsidian'}/plugins/markdown-x-publisher`);
+    return this.diagnosticLog ??= new DiagnosticLog(this.app, this.manifest?.dir ?? `${this.app.vault.configDir ?? '.obsidian'}/plugins/markdown-x-publisher`, this.manifest?.version);
   }
 
   async onload(): Promise<void> {
@@ -155,7 +156,7 @@ export default class MarkdownXPublisher extends Plugin {
     if (this.bridge) {
       const bridge = this.bridge;
       try {
-        await bridge.call('browser_tabs', { action: 'list' });
+        await probeTabs(bridge);
         this.assertConnectionCurrent(settings);
         if (this.bridge === bridge) return bridge;
       } catch {
@@ -164,6 +165,7 @@ export default class MarkdownXPublisher extends Plugin {
         this.assertConnectionCurrent(settings);
       }
     }
+    const connectingAt = Date.now();
     const bridge = await connectBrowser(settings, (event, details) => this.diagnostics.record(event, details));
     let adopted = false;
     try {
@@ -172,7 +174,7 @@ export default class MarkdownXPublisher extends Plugin {
       this.bridgeSettings = { ...settings };
       adopted = true;
       // This also establishes the real extension connection for the connection-test button.
-      await bridge.call('browser_tabs', { action: 'list' });
+      await probeTabs(bridge, connectingAt);
       this.assertConnectionCurrent(settings);
       if (this.bridge !== bridge) throw new Error('浏览器连接已释放，请重新操作。');
       return bridge;
@@ -223,7 +225,7 @@ export default class MarkdownXPublisher extends Plugin {
     if (this.unloaded) throw new Error('插件已停用，保存已取消。');
     if (this.busy) throw new Error('已有文章正在保存。');
     this.busy = true;
-    this.diagnostics.start('save');
+    this.diagnostics.start('save', session);
     const started = Date.now();
     let stage = 'prepare';
     const diagnostic = (event: string, details?: Record<string, string | number | boolean | null>): void => {
@@ -233,8 +235,9 @@ export default class MarkdownXPublisher extends Plugin {
     try {
       const connection = this.connectionSettings();
       if (!connection.token) throw new Error('请先在插件设置中配置浏览器连接凭据，并测试连接。');
-      progress('正在准备正文图片…');
-      const sources = [...new Set(note.blocks.filter(block => block.type === 'image').map(block => block.source))];
+      const reuse = Boolean(session.pendingVerification || (session.resumable && session.layout && session.mediaUpload?.result));
+      if (!reuse) progress('正在准备正文图片…');
+      const sources = reuse ? [] : [...new Set(note.blocks.filter(block => block.type === 'image').map(block => block.source))];
       const assets = [];
       for (const [index, source] of sources.entries()) {
         const imageStarted = Date.now();
@@ -246,7 +249,8 @@ export default class MarkdownXPublisher extends Plugin {
       stage = 'connection';
       const bridge = await this.getBridge(connection);
       stage = 'draft';
-      const result = await saveDraft(bridge, { title: note.title, blocks: note.blocks, images: assets, cover: coverAsset }, progress, diagnostic, session);
+      const request = reuse ? undefined : { title: note.title, blocks: note.blocks, images: assets, cover: coverAsset };
+      const result = await saveDraft(bridge, request, progress, diagnostic, session);
       diagnostic('operation.completed', { operation: 'save', elapsedMs: Date.now() - started });
       return result;
     } catch (error) {

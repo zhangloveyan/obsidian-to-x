@@ -6,6 +6,7 @@ import type { RuntimePaths } from './browser/discovery';
 import { detectChromeExtension } from './browser/extension';
 import { normalizeToken } from './browser/runtime';
 import { chooseRuntimeFolder } from './ui/folder-picker';
+import { BUILD_ID } from './build';
 
 export interface PublisherSettings {
   nodePath: string;
@@ -132,7 +133,7 @@ export class PublisherSettingTab extends PluginSettingTab {
           finally { operation = null; if (alive()) controls(); }
         });
       });
-    root.createDiv({ cls: 'mxp-plugin-version', text: `当前版本 v${this.publisher.manifest.version}` });
+    root.createDiv({ cls: 'mxp-plugin-version', text: `当前版本 v${this.publisher.manifest.version} · 构建 ${BUILD_ID}` });
     const paths = (): RuntimePaths => ({ nodePath: clean(fields.nodePath.input.value), mcpPath: clean(fields.mcpPath.input.value) });
     const configured = () => Boolean(savedPaths.nodePath && savedPaths.mcpPath);
     const dirty = () => !configured() || pathKeys.some(key => paths()[key] !== savedPaths[key]);

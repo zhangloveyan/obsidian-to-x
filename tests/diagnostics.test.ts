@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { App } from 'obsidian';
 import { classifyDiagnosticError, DiagnosticLog, sanitizeDiagnostic } from '../src/diagnostics';
+import { BUILD_ID } from '../src/build';
 
 function host(initial = ''): { app: App; saved(): string; writes: string[] } {
   let value = initial;
@@ -30,6 +31,38 @@ test('logs stage statistics while excluding note data, credentials and raw error
   assert.deepEqual([...new Set(storage.writes)], ['.obsidian/plugins/markdown-x-publisher/logs/latest.log']);
 });
 
+test('all attempts for one draft survive connection tests, late success and log reload', async () => {
+  const storage = host();
+  const dir = '.obsidian/plugins/markdown-x-publisher';
+  const log = new DiagnosticLog(storage.app, dir, '0.1.20');
+  const draft = { draft: { id: 'private-draft-id' }, fingerprint: 'private-hash' };
+  for (const completed of [4, 8]) {
+    log.start('save', draft);
+    log.record('media_upload_confirmed', { completed });
+    for (let i = 0; i < 550; i++) log.record('mcp.tool.completed', { tool: 'browser_evaluate', durationMs: i });
+    log.fail('upload-images', new Error('等待图片绑定超时'));
+    await log.flush();
+  }
+  log.start('connection');
+  await log.flush();
+  assert.doesNotMatch(log.text(), /media_upload_confirmed/);
+  log.start('save', draft);
+  log.record('operation.completed', { operation: 'save' });
+  await log.flush();
+  assert.match(log.text(), /attempt=1.*completed=4.*media_bind_timeout.*attempt=2.*completed=8.*media_bind_timeout.*attempt=3.*operation.completed/s);
+  assert.equal(log.text().split('version=0.1.20 build=' + BUILD_ID).length, 4);
+  assert.doesNotMatch(storage.saved(), /private-draft-id|private-hash|connection/);
+  const restored = new DiagnosticLog(storage.app, dir);
+  await restored.init();
+  assert.equal(restored.text(), log.text());
+  log.start('save', {});
+  assert.doesNotMatch(log.text(), /attempt=2|media_upload_confirmed/);
+  await log.clear();
+  log.start('save', draft);
+  assert.doesNotMatch(log.text(), /attempt=2|media_upload_confirmed/);
+  await log.flush();
+});
+
 test('sanitizes embedded URL queries, credential assignments, long values and local paths', () => {
   assert.equal(sanitizeDiagnostic('Authorization: Bearer opaque'), '[敏感信息已隐藏]');
   assert.equal(sanitizeDiagnostic('token=opaque'), '[敏感信息已隐藏]');
@@ -44,7 +77,8 @@ test('sanitizes embedded URL queries, credential assignments, long values and lo
   assert.equal(classifyDiagnosticError(new Error('MCP error -32000: Connection closed')).code, 'transport_closed');
   assert.equal(classifyDiagnosticError(new Error('ReadBuffer exceeded maximum size of 10485760 bytes')).code, 'transport_message_too_large');
   assert.equal(classifyDiagnosticError(new Error('第 4 张图片上传失败：mediaId timeout')).code, 'media_upload_timeout');
-  assert.equal(classifyDiagnosticError(new Error('MXP_MEDIA_UPLOAD_TIMEOUT: 第 4 张图片等待 180 秒仍未完成上传')).code, 'media_upload_timeout');
+  assert.equal(classifyDiagnosticError(new Error('已确认 4/13 张，第 5–8 张图片尚未提交。已等待 60 秒，X 正文图片选择窗口未准备好。')).code, 'media_picker_timeout');
+  assert.equal(classifyDiagnosticError(new Error('MXP_MEDIA_UPLOAD_TIMEOUT: 第 4 张图片等待 60 秒仍未完成上传')).code, 'media_upload_timeout');
   assert.equal(classifyDiagnosticError(new Error('保存后图片占位符重新出现，正文尚未完整保存。')).code, 'media_relocation_unstable');
   assert.equal(classifyDiagnosticError(new Error('MXP_RELOCATION_UNSTABLE: 图片位置尚未稳定')).code, 'media_relocation_unstable');
   assert.equal(classifyDiagnosticError(new Error('第 3 张图片上传失败：multiple new media identities; upload source is ambiguous')).code, 'media_identity_ambiguous');
@@ -52,6 +86,8 @@ test('sanitizes embedded URL queries, credential assignments, long values and lo
 });
 
 test('keeps the first actionable failure category inside a later wait timeout', () => {
+  assert.equal(classifyDiagnosticError(new Error('X 编辑器中第 1 张表格第 7 行第 1 列与草稿记录不一致。')).code, 'verification_table_mismatch');
+  assert.equal(classifyDiagnosticError(new Error('X 编辑器中第 2 个代码块与草稿记录不一致。')).code, 'verification_code_mismatch');
   const result = classifyDiagnosticError(new Error('等待新建文章入口超时：### Error\nError: MXP_CREATE_AMBIGUOUS: 未找到唯一的新建文章入口（找到 2 个），请打开 X 文章列表。'));
   assert.equal(result.code, 'create_entry_ambiguous');
   assert.equal(result.count, 2);

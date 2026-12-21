@@ -196,6 +196,7 @@ async function harness(options: { configured?: boolean; busy?: boolean; result?:
 test('first use stays empty until explicit detection, which fills paths without saving or touching token edits', async () => {
   const h = await harness({ configured: false, token: '' });
   h.tab.display();
+  assert.equal(h.tab.containerEl.find(element => element.classes.has('mxp-plugin-version'))?.text, '当前版本 v0.1.19 · 构建 development');
   h.tick(); await settle(); h.tick();
   assert.equal(h.node().value, ''); assert.equal(h.mcp().value, '');
   assert.equal(h.calls.runtime.length, 0); assert.equal(h.calls.extension, 0);

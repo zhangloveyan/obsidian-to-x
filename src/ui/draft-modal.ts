@@ -7,7 +7,7 @@ import { CoverPicker } from './cover-picker';
 import { CoverCropModal } from './cover-crop-modal';
 import type { CoverSelection } from './cover-selection';
 import type { DraftSaveSession } from '../browser/x-draft';
-import { FormattingMismatchError } from '../browser/formatting';
+import { draftErrorText, FormattingMismatchError } from '../browser/formatting';
 
 export class DraftModal extends Modal {
   private saving = false;
@@ -114,27 +114,34 @@ export class DraftModal extends Modal {
       if (!this.session.resumable) this.session = {};
       this.saving = true;
       disableControls(true);
-      save.setText('保存中…');
+      save.setText(this.session.pendingVerification ? '核验中…' : '保存中…');
       void (async () => {
         try {
           const result = await this.publisher.saveDraft(this.file, { ...this.note, title }, message => {
             if (!this.closed) status.setText(message);
           }, cover.asset, this.session);
           this.saved = true;
-          new Notice('X 草稿已保存并核对。', 3000);
+          new Notice(result.warning ?? 'X 草稿已保存并核对。', result.warning ? 9000 : 3000);
           if (this.closed) return;
           status.empty();
-          status.createEl('a', { text: '草稿已保存并核对，打开 X 查看', href: result.url, attr: { target: '_blank', rel: 'noopener noreferrer' } });
+          if (result.warning) status.createEl('p', { text: result.warning });
+          status.createEl('a', { text: result.warning ? '打开 X 草稿检查排版' : '草稿已保存并核对，打开 X 查看', href: result.url, attr: { target: '_blank', rel: 'noopener noreferrer' } });
           save.setText('已保存');
           cancel.setText('关闭');
           cancel.disabled = false;
-          this.closeTimer = window.setTimeout(() => { if (this.saved && !this.closed) this.close(); }, 1500);
+          if (!result.warning) this.closeTimer = window.setTimeout(() => { if (this.saved && !this.closed) this.close(); }, 1500);
         } catch (error) {
-          const message = `保存未完成：${error instanceof Error ? error.message : String(error)}`;
+          const verifyOnly = this.session.resumable && this.session.pendingVerification;
+          const layoutOnly = this.session.resumable && this.session.layout && this.session.mediaUpload?.result;
+          const detail = draftErrorText(error);
+          const message = verifyOnly
+            ? `X 已接收保存请求，暂时无法确认结果。${detail.replace(/^核验已保存草稿超时：/, '')}`
+            : `保存未完成：${detail}`;
           if (this.closed) new Notice(message, 6000);
           else {
             const mismatch = error instanceof FormattingMismatchError;
-            const recovery = mismatch ? error.draftUrl : message.match(/https:\/\/x\.com\/compose\/articles\/edit\/\d+/)?.[0];
+            const recovery = mismatch ? error.draftUrl : this.session.draft?.url;
+            const retryFrom = this.session.resumable && this.session.mediaUpload?.retryFrom;
             if (mismatch) {
               status.empty();
               status.createEl('strong', { text: `保存已停止。${error.heading}` });
@@ -144,11 +151,14 @@ export class DraftModal extends Modal {
             if (recovery) {
               status.createEl('p').createEl('a', { text: '打开已创建的草稿检查', href: recovery, attr: { target: '_blank', rel: 'noopener noreferrer' } });
               if (mismatch) status.createEl('p', { text: '请先检查 X 草稿。若要修改原文，请关闭此窗口，修改后重新保存到新草稿。' });
+              else if (verifyOnly) status.createEl('p', { text: '请保持此窗口打开，在 Chrome 中切回原草稿，点击“重新核验”。只会检查这篇草稿，不会再次上传图片或改写内容。' });
+              else if (layoutOnly) status.createEl('p', { text: '图片已全部上传。请保持此窗口和 X 原草稿页打开，点击“重试排版”。插件会核对已保存的图片，按原文位置排版，不会重新上传。' });
+              else if (retryFrom) status.createEl('p', { text: `请保持此窗口和 X 草稿页打开。如果 X 仍显示图片选择窗口，请先关闭它。点击“重试上传”将从第 ${retryFrom} 张开始逐张上传。` });
               else status.createEl('p', { text: this.session.resumable
-                ? '已保留本次进度。保持此窗口和 X 草稿页打开，点击继续会核对已上传图片，再接着完成当前草稿。'
+                ? '请保持此窗口和 X 草稿页打开。点击“继续当前草稿”会先核对上传结果，不会重复上传。'
                 : '本次进度无法安全续传，请先检查已有草稿。' });
             }
-            save.setText(this.session.resumable ? '继续当前草稿' : recovery ? '另存新草稿' : '重新保存');
+            save.setText(verifyOnly ? '重新核验' : layoutOnly ? '重试排版' : retryFrom ? '重试上传' : this.session.resumable ? '继续当前草稿' : recovery ? '另存新草稿' : '重新保存');
           }
         } finally {
           this.saving = false;

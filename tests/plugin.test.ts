@@ -184,9 +184,28 @@ test('a resumable image failure retains the same browser connection for continui
   assert.equal(calls.filter(call => call.name === 'close').length, 0);
   control.resumableFailure = false;
   await instance.saveDraft({ path: 'selected.md' }, note, () => {}, undefined, session);
+  assert.match(instance.diagnostics.text(), /attempt=1.*operation.failed.*attempt=2.*operation.completed/s);
   assert.equal(calls.filter(call => call.name === 'connect').length, 1);
   instance.onunload();
   assert.equal(calls.filter(call => call.name === 'close').length, 1);
+});
+
+test('a layout retry passes no image bytes and does not reopen any original files', async () => {
+  const { instance, calls } = await pluginHarness();
+  await instance.saveDraft({ path: 'selected.md' }, note, () => {}, undefined, {
+    resumable: true, layout: { title: note.title, blocks: note.blocks }, mediaUpload: { result: [{ id: 'abc' }] },
+  });
+  assert.equal(calls.filter(call => call.name === 'image').length, 0);
+  assert.equal(calls.filter(call => call.name === 'save').length, 1);
+  assert.equal(calls.find(call => call.name === 'save')?.request, undefined);
+});
+
+test('a pending verification skips reading or downloading local and remote images', async () => {
+  const { instance, calls } = await pluginHarness();
+  await instance.saveDraft({ path: 'selected.md' }, note, () => {}, undefined, { resumable: true, pendingVerification: { id: '123' } });
+  assert.equal(calls.filter(call => call.name === 'image').length, 0);
+  assert.equal(calls.filter(call => call.name === 'save').length, 1);
+  assert.equal(calls.find(call => call.name === 'save')?.request, undefined);
 });
 
 test('missing setup and concurrent saves do not start a browser or upload anything', async () => {

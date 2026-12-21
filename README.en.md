@@ -10,6 +10,15 @@ Preview the content in Obsidian, adjust the title, and choose a cover. The plugi
 
 *Captured in Obsidian: edit the sample article on the left, review the plugin preview on the right, and save it as an X draft. The interface is currently in Chinese.*
 
+## What's new in 0.1.21
+
+- **Support for both X Article editors.** The plugin uses page controls and icons to find the article and image buttons across different interface languages.
+- **One fewer reload for image uploads.** The plugin checks uploaded images on the current page and puts them back in their original positions. If X is still loading, it retries layout once and waits up to 60 seconds. After a timeout, select **Retry layout (重试排版)** to continue without uploading the images again.
+- **Fewer blank tabs.** When saving, the plugin prefers an available X tab, then the blank tab Playwright opened when connecting. It leaves open draft editors alone.
+- Fixed extra blank lines at the start of some code blocks and tables, misplaced styles and links near emoji, and a Chrome connection issue on macOS when access to the profile folder is restricted.
+
+Already installed? Check for updates under **Settings → Community plugins**. Your saved paths and connection token carry over.
+
 ## Features
 
 - **Article preview**: review the converted content, with automatic preview updates as you edit the note.
@@ -134,7 +143,7 @@ After a successful test in the current plugin session, reopening settings shows 
 
 You can also open the save dialog with **Save to X draft (保存到 X 草稿)** or a Markdown file's context menu.
 
-Each save creates a new draft. Title and cover changes in the save dialog do not modify the source note.
+The first save creates a new X draft. Keep the dialog and the X draft tab open and wait for verification before editing. Continuing, retrying, or verifying again in the same dialog uses that draft. Changes to the title and cover leave the original note untouched.
 
 ![Save to X draft dialog with title, cover preview, and save controls](docs/images/save-draft.png)
 
@@ -189,15 +198,19 @@ Rendering from Dataview, complex HTML, custom fonts, and other plugins is not gu
 
 | Situation | Explanation and action |
 | --- | --- |
-| The page reloads automatically | The plugin reloads the draft to verify the body, images, and saved result. This is part of the normal workflow. |
-| Saving an article with many images is slow | Images upload one at a time. The time needed depends on their number, size, and network speed. Wait for the progress messages. |
-| Saving is interrupted | If **Continue current draft (继续当前草稿)** appears, keep the save dialog and corresponding X draft page open. Resolve the reported issue, then continue. |
+| The page reloads automatically | For articles with images, the plugin reloads the draft to check the text before uploading. It then tries to arrange the images on the current page and reloads after saving to verify the result. |
+| A blank tab appears after testing the connection | Playwright may open a blank tab. You can leave it open. When you save, the plugin checks whether it can use that tab for X. |
+| Saving an article with many images is slow | Depending on the X editor, the plugin uploads images individually or in batches of up to four. It then places them in their original positions and checks the saved draft. Keep the X draft tab open until saving finishes. |
+| The image picker does not open | The plugin checks once per second for up to 60 seconds. If **Retry upload (重试上传)** appears, close any open image picker in X and select Retry. Uploads resume one at a time from the first image that was never submitted. |
+| Saving is interrupted | Keep the save dialog and the X draft tab open. Select **Continue current draft (继续当前草稿)** to check which images X received and avoid duplicate uploads. |
+| The images have uploaded but are still at the end of the draft | The plugin checks the images on the current page first. If X is still loading, it retries layout once and waits up to 60 seconds. If it times out, keep the dialog open, switch back to the original draft in Chrome and select **Retry layout (重试排版)**. This step never uploads the images again. |
+| X accepted the save request but verification is pending | Keep the dialog open, switch back to the original draft in Chrome and select **Verify again (重新核验)**. This only reads the draft. It will neither upload images again nor rewrite the article. |
 | Chrome cannot connect | Check that the extension is enabled and the credential comes from the current Chrome profile, then test the connection again. |
 | You need to report a problem | Select **View log (查看日志)** or run **View problem log (查看问题日志)**. Copy the log and submit an [Issue](https://github.com/zhangloveyan/obsidian-to-x/issues). |
 
 Continuation progress is stored only in the current dialog. Closing it or restarting Obsidian discards that progress, but any X draft already created remains available on the website.
 
-A new save or connection test replaces the previous problem log. Copy it before retrying if you need it for a report.
+Continuing the same draft, retrying an upload or layout, or verifying again keeps earlier attempts in the same log. The running build ID appears in the lower right of the settings page and in the log. Copy the log before starting a new draft or testing the connection, as these operations switch to a new log.
 
 ## Privacy and data access
 

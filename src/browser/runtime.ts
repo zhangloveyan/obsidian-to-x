@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { version as pluginVersion } from '../../manifest.json';
 import type { BrowserBridge, ConnectionSettings, DiagnosticSink } from '../model';
 import { detectRuntime } from './discovery';
 import { chromeExecutableForProtectedProfile } from './extension';
@@ -133,7 +134,7 @@ export async function connectBrowser(settings: ConnectionSettings, diagnostic?: 
     stderr: 'ignore',
     cwd: directory,
   });
-  const client = new Client({ name: 'markdown-x-publisher', version: '0.1.8' }, { capabilities: {} });
+  const client = new Client({ name: 'markdown-x-publisher', version: pluginVersion }, { capabilities: {} });
   let closing: Promise<void> | undefined;
   let messageTooLarge = false;
   client.onerror = error => {
@@ -162,14 +163,14 @@ export async function connectBrowser(settings: ConnectionSettings, diagnostic?: 
     const missing = REQUIRED_TOOLS.filter(name => !available.has(name));
     if (missing.length) throw new Error(`Playwright MCP 缺少必要工具：${missing.join('、')}。请检查安装版本。`);
     emitDiagnostic(diagnostic, 'mcp.connection.ready', { toolCount: available.size });
-    const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
+    const call = async (name: string, args: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT): Promise<unknown> => {
       try {
         const tool = /^browser_[a-z_]{1,60}$/.test(name) ? name : 'unsupported';
         const argumentBytes = Buffer.byteLength(JSON.stringify(args), 'utf8');
         return await measured(diagnostic, 'mcp.tool', { tool, argumentBytes }, async () => {
           if (closing) throw new Error('浏览器连接已经关闭。');
           if (!available.has(name)) throw new Error(`Playwright MCP 不支持工具：${name}。`);
-          const response = await client.callTool({ name, arguments: args }, undefined, { timeout: REQUEST_TIMEOUT });
+          const response = await client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs });
           assertToolSuccess(response);
           return response;
         });
@@ -179,8 +180,8 @@ export async function connectBrowser(settings: ConnectionSettings, diagnostic?: 
     };
     return {
       call,
-      async evaluate<T>(expression: string): Promise<T> {
-        const response = await call('browser_evaluate', { function: expression });
+      async evaluate<T>(expression: string, timeoutMs?: number): Promise<T> {
+        const response = await call('browser_evaluate', { function: expression }, timeoutMs);
         try { return parseEvaluationResult<T>(response); }
         catch (error) {
           emitDiagnostic(diagnostic, 'mcp.evaluate.failed', { tool: 'browser_evaluate', code: 'invalid_result' });

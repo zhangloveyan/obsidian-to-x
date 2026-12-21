@@ -52,6 +52,7 @@ class NativePage implements BrowserBridge {
   middleBlank = false;
   unavailable = false;
   savedIds: string[] | undefined;
+  editorKind?: DraftSnapshot['editorKind'];
   reads = 0;
   uploadReads = 0;
   beforeRead?: (page: NativePage, action: Extract<PageAction, { kind: 'read' }>) => void;
@@ -87,7 +88,8 @@ class NativePage implements BrowserBridge {
     const value: DraftSnapshot = {
       id: this.articleId, url: `https://x.com/compose/articles/edit/${this.articleId}`, documentId: this.documentId,
       content: this.unavailable ? null : draft(this.images, this.body, this.middleBlank), titleInputs: ['Private title'],
-      saved: { title: 'Private title', cover: null, media: this.savedIds ?? this.images.flatMap(image => image.id ? [image.id] : []) },
+      editorKind: this.editorKind,
+      saved: { title: this.editorKind ? '' : 'Private title', cover: null, media: this.savedIds ?? this.images.flatMap(image => image.id ? [image.id] : []) },
       ...(action.uploadId ? { upload: { state: this.tokens.get(action.uploadId) ?? 'missing' } } : {}),
     };
     return value as T;
@@ -107,6 +109,43 @@ function setup(t: TestContext, count = 3) {
   return { time, session, page, files, messages, events, run };
 }
 
+test('a switch in either direction checks the whole body and confirms pending files once using server IDs', async t => {
+  const { page, run, session, files } = setup(t, 3);
+  page.editorKind = 'lexical';
+  let checks = 0;
+  page.onUpload = state => {
+    state.images.unshift({ id: 'id-' + state.uploads.length, key: 'new', localId: null });
+    state.images.forEach((image, i) => { image.key = String(i); });
+    if (state.uploads.length >= 2) {
+      state.editorKind = state.uploads.length === 2 ? 'draft-js' : 'lexical';
+      state.documentId = 'next-' + state.uploads.length;
+    }
+  };
+  page.beforeRead = (_page, action) => { if (action.uploadId && !action.mediaOnly) checks++; };
+  const result = await run();
+  assert.equal(checks, 2);
+  assert.equal(page.uploads.length, 3);
+  assert.equal(session.pending, undefined);
+  assert.deepEqual(result.map(image => [image.source, image.id, image.serverOnly, image.localId]),
+    files.map((file, i) => [file.source, 'id-' + (i + 1), true, '']));
+});
+
+test('an editor switch cannot accept an edited body or reassign an old ID by recycled key', async t => {
+  const { page, run, session } = setup(t, 3);
+  page.editorKind = 'draft-js';
+  page.beforeRead = state => {
+    if (state.uploads.length !== 2) return;
+    state.editorKind = 'lexical';
+    state.images[0]!.id = 'unrelated';
+  };
+  await assert.rejects(run(), /旧图片丢失|无法唯一对应/);
+  assert.equal(page.uploads.length, 2);
+  assert.ok(session.pending);
+  page.body = 'edited';
+  await assert.rejects(run(), /正文已变化/);
+  assert.equal(page.uploads.length, 2);
+});
+
 test('four native uploads survive complete entity-key rebuilding and use distinct stable confirmation windows', async t => {
   const { page, run, files, session } = setup(t, 4);
   page.beforeRead = state => { state.images = state.images.map((image, index) => ({ ...image, key: `read-${state.reads}-key-${index}` })); };
@@ -114,7 +153,7 @@ test('four native uploads survive complete entity-key rebuilding and use distinc
   assert.deepEqual(result.map(image => image.source), files.map(file => file.source));
   assert.deepEqual(result.map(image => image.id), ['private-media-1', 'private-media-2', 'private-media-3', 'private-media-4']);
   assert.equal(page.uploads.length, 4);
-  for (let index = 1; index < page.uploads.length; index++) assert.ok(page.uploads[index]!.at - page.uploads[index - 1]!.at >= 500);
+  for (let index = 1; index < page.uploads.length; index++) assert.equal(page.uploads[index]!.at - page.uploads[index - 1]!.at, 1000);
   assert.equal(session.pending, undefined);
   assert.strictEqual(session.result, result);
 });
@@ -224,8 +263,8 @@ for (const field of ['localId', 'category'] as const) {
       state.images.push({ id: `media-${state.uploads.length}`, key: `key-${state.uploads.length}`, localId: `native-local-${state.uploads.length}`, category: 'ObservedArticleImage' });
       if (state.uploads.length === 1) state.images[0]![field] = null;
     };
-    await assert.rejects(run(), /MXP_MEDIA_STATE_UNSTABLE.*180 秒/);
-    assert.equal(time.now(), 180_000);
+    await assert.rejects(run(), /MXP_MEDIA_STATE_UNSTABLE.*60 秒/);
+    assert.equal(time.now(), 60_000);
     assert.equal(page.uploads.length, 1);
     assert.ok(session.pending);
     assert.equal(session.result, undefined);
@@ -262,15 +301,27 @@ test('observed category conflicts still stop before a later file can be submitte
   assert.equal(page.uploads.length, 2);
 });
 
+test('the last poll at 60 seconds can confirm a stable image without another upload', async t => {
+  const { page, run, time } = setup(t, 1);
+  page.onUpload = () => undefined;
+  page.beforeRead = state => {
+    if (time.now() >= 59_000) state.images = [{ id: 'final', key: 'last', localId: 'local-last' }];
+  };
+  assert.equal((await run())[0]?.id, 'final');
+  assert.equal(time.now(), 60_000);
+  assert.equal(page.uploads.length, 1);
+});
+
 test('timeout retains the pending upload; a late success is claimed once on explicit continuation', async t => {
   const { page, run, time, session } = setup(t, 2);
   let allowFirst = false;
   page.onUpload = state => { if (state.uploads.length === 2) state.images.push({ id: 'second', key: 'second-key', localId: 'second-local' }); };
   page.beforeRead = state => { if (allowFirst && !state.images.some(image => image.id === 'late-first')) state.images.unshift({ id: 'late-first', key: 'late-first-key', localId: 'late-first-local' }); };
   await assert.rejects(run(), /MXP_MEDIA_UPLOAD_TIMEOUT/);
-  assert.equal(time.now(), 180_000);
+  assert.equal(time.now(), 60_000);
   const pendingId = session.pending?.uploadId;
   assert.ok(pendingId);
+  assert.equal(session.retryFrom, undefined);
   assert.equal(page.uploads.length, 1);
   allowFirst = true;
   const result = await run();
@@ -282,7 +333,8 @@ test('timeout retains the pending upload; a late success is claimed once on expl
 test('explicit not-submitted response clears pending and retries the file after the DOM blocker is resolved', async t => {
   const { page, run, session, time } = setup(t, 2);
   page.preflight = () => ({ state: 'not-submitted', reason: '请先关闭已有弹窗。' });
-  await assert.rejects(run(), /图片尚未提交.*请先关闭已有弹窗.*再次继续上传/);
+  await assert.rejects(run(), /0\/2 张，第 1 张图片尚未提交.*请先关闭已有弹窗/);
+  assert.equal(session.retryFrom, 1);
   assert.equal(session.pending, undefined);
   assert.equal(page.uploads.length, 0);
   assert.equal(page.tokens.size, 0);
@@ -290,6 +342,7 @@ test('explicit not-submitted response clears pending and retries the file after 
   const preventedToken = page.attempts[0];
   page.preflight = undefined;
   assert.equal((await run()).length, 2);
+  assert.equal(session.retryFrom, undefined);
   assert.equal(page.attempts.length, 3);
   assert.equal(page.uploads.length, 2);
   assert.ok(page.uploads.every(upload => upload.id !== preventedToken));
@@ -298,7 +351,8 @@ test('explicit not-submitted response clears pending and retries the file after 
 test('not-submitted on a later file preserves confirmed images and resumes from that file', async t => {
   const { page, run, session, files } = setup(t, 3);
   page.preflight = state => state.uploads.length === 1 ? { state: 'not-submitted', reason: '正文媒体菜单尚未就绪。' } : undefined;
-  await assert.rejects(run(), /图片尚未提交/);
+  await assert.rejects(run(), /1\/3 张，第 2 张图片尚未提交/);
+  assert.equal(session.retryFrom, 2);
   assert.equal(session.pending, undefined);
   assert.equal(session.confirmed?.length, 1);
   assert.equal(page.uploads.length, 1);
@@ -316,7 +370,7 @@ test('an unknown submission response retains pending and never becomes permissio
   assert.ok(token);
   page.preflight = undefined;
   await assert.rejects(run(), /MXP_MEDIA_UPLOAD_TIMEOUT/);
-  assert.equal(time.now(), 180_000);
+  assert.equal(time.now(), 60_000);
   assert.equal(session.pending?.uploadId, token);
   assert.equal(page.attempts.length, 1);
   assert.equal(page.uploads.length, 0);
@@ -458,10 +512,10 @@ test('a permanently missing editor has a bounded wait, retains pending, and repo
   const { page, run, session, time, events } = setup(t, 2);
   page.beforeRead = state => { state.unavailable = state.uploads.length > 0; };
   await assert.rejects(run(), /MXP_MEDIA_STATE_UNSTABLE/);
-  assert.equal(time.now(), 180_000);
+  assert.equal(time.now(), 60_000);
   assert.equal(page.uploads.length, 1);
   assert.ok(session.pending);
-  assert.equal(events.filter(event => event.details?.state === 'editor_unavailable').length, 17);
+  assert.equal(events.filter(event => event.details?.state === 'editor_unavailable').length, 5);
 });
 
 test('slow progress and diagnostics contain only state and counts, never body, paths, tokens, or media IDs', async t => {

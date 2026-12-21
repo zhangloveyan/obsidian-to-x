@@ -57,4 +57,6 @@ GitHub Release 的 tag 必须与 `manifest.json` 的 `version` 完全一致，�
 
 ## 5. 后续版本
 
-每次更新按同样步骤验证、更新三处版本信息、重新生成许可证和安装附件，再创建同版本 GitHub Release。首版收录后通常不需每版重新提交插件，但应响应目录后续审查结果。不要在插件内部实现自更新或自动更新外部 MCP 依赖。[官方提交说明](https://docs.obsidian.md/plugins/releasing/submit-plugin) · [开发者政策](https://docs.obsidian.md/community-directory/developer-policies)
+已上架插件在原条目更新。同步 `manifest.json`、`package.json`、`package-lock.json` 和 `versions.json`，完成验证和打包，再发布同版本的 GitHub Release。MCP 客户端从 `manifest.json` 读取版本号。
+
+在社区管理页检查对应版本的审核结果。目录定期检查新版本，也可从原条目的 **… → Check for new releases** 手动触发。发布前可用 **Review branch** 预检提交，正式审核结果以发布版本为准。不要在插件内部实现自更新或自动更新外部 MCP 依赖。[官方更新与审核说明](https://docs.obsidian.md/community-directory/faq) · [开发者政策](https://docs.obsidian.md/community-directory/developer-policies)

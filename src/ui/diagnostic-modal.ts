@@ -9,7 +9,8 @@ export class DiagnosticModal extends Modal {
     this.setTitle('问题日志');
     const root = this.contentEl;
     root.empty();
-    root.createEl('p', { cls: 'mxp-help', text: '仅记录最近一次操作的阶段、耗时和状态，不记录文章正文、图片或浏览器连接凭据。日志只保存在本地。' });
+    root.createEl('p', { cls: 'mxp-help', text: `当前运行 v${this.log.version} · 构建 ${this.log.build}` });
+    root.createEl('p', { cls: 'mxp-help', text: '同一草稿的重试会接着记录。日志只保存在本地，不记录文章正文、图片或浏览器连接凭据。' });
     const output = root.createEl('textarea', { cls: 'mxp-diagnostic-log', attr: { readonly: '', rows: '18', cols: '68', 'aria-label': '问题日志', spellcheck: 'false' } });
     const refresh = (): void => { output.value = this.log.text() || '暂时没有日志。完成一次连接测试或保存操作后，可在这里查看。'; };
     refresh();

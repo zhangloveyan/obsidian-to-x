@@ -1,8 +1,12 @@
 # Verification record
 
-Version: **0.1.20**. Updated: **2026-10-14**. Timestamps below use UTC.
+This record covers **0.1.21** as of **2026-12-21**. Timestamps below use UTC.
 
 ## Build and automated checks
+
+For 0.1.21, a clean dependency install and `npm run package` passed on Windows with Node.js 22.14.0. TypeScript, the production build, ESLint and **309 tests** passed. All five files in the manual-install ZIP matched the packaged files byte for byte. Both README files link to the same nine screenshots and all relative links resolve.
+
+Coverage includes both X editors, an editor change during recovery, delayed media bindings, layout retry without image resubmission, final verification and tab selection. Isolated Chromium checks used Playwright MCP 0.0.83 with a local page. They confirmed reuse of a connection blank and preservation of an existing blank and unrelated tabs. A Windows test with Obsidian 1.11.7 and Chrome verified a live X draft on a development build before the tab change. The release build did not repeat the live upload. The macOS profile fallback has automated coverage only.
 
 A clean `npm ci` and `npm run package` for 0.1.20 passed TypeScript, the production build, whole-project ESLint and **212 tests** on Windows. The installable directory contains the five expected plugin files: `main.js`, `manifest.json`, `styles.css`, `LICENSE` and `THIRD_PARTY_NOTICES.md`. The manual-install ZIP contains only those five files under `markdown-x-publisher/`.
 

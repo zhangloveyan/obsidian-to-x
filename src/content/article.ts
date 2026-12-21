@@ -38,6 +38,46 @@ function plainInline(tokens: Token[]): string {
   }).join('');
 }
 
+/** Rendered cells are for checking the live editor, never for comparing two
+ * sources: identical labels can conceal different link destinations. */
+export function markdownPreview(markdown: string): { kind: 'table'; rows: string[][] } | { kind: 'code'; text: string } | undefined {
+  const tokens = parser.parse(markdown, {});
+  const first = tokens[0];
+  if (first?.type === 'code_block' || first?.type === 'fence') {
+    return { kind: 'code', text: first.content.replace(/\n$/, '') };
+  }
+  if (first?.type !== 'table_open') return;
+  const rows: string[][] = [];
+  for (const token of tokens) {
+    if (token.type === 'tr_open') rows.push([]);
+    if (token.type === 'inline') rows.at(-1)?.push(plainInline(token.children ?? []).replace(/<br\s*\/?>/gi, '\n'));
+    if (token.type === 'table_close') break;
+  }
+  return { kind: 'table', rows };
+}
+
+/** Read the authored cell markup, including links, emphasis and code. Only
+ * table padding and the number of separator dashes are insignificant. */
+export function tableSource(markdown: string): { rows: string[][]; alignment: string[] } | undefined {
+  const tokens = parser.parse(markdown, {});
+  const first = tokens[0];
+  if (first?.type !== 'table_open' || tokens.at(-1)?.type !== 'table_close' ||
+      first.map?.[0] !== 0 || first.map[1] !== markdown.trimEnd().split(/\r?\n/).length) return;
+  const rows: string[][] = [], alignment: string[] = [];
+  for (const token of tokens) {
+    if (token.type === 'tr_open') rows.push([]);
+    if (token.type === 'th_open') alignment.push(String(token.attrGet('style') ?? ''));
+    if (token.type === 'inline') rows.at(-1)?.push(token.content);
+  }
+  // markdown-it pads or truncates rows to the header width. Do not discard
+  // an extra field when deciding whether two authored tables are equivalent.
+  for (const line of markdown.trimEnd().split(/\r?\n/)) {
+    const cells = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/);
+    if (cells.length !== alignment.length) return;
+  }
+  return { rows, alignment };
+}
+
 function imageSource(token: Token): string {
   const source = String(token.attrGet('src') ?? '');
   if (token.meta?.obsidianImage || /^https?:\/\//i.test(source)) return source;
@@ -466,10 +506,10 @@ export function serializeContent(blocks: ContentBlock[], media: Map<string, Uplo
       addBlock(block.kind, block.text, block.styles.map((style) => ({ ...style })), ranges);
     } else if (block.type === 'image') {
       const uploaded = media.get(block.source);
-      if (!uploaded?.id || !uploaded.localId || !uploaded.category) throw new Error(`Image has not been uploaded: ${block.source}`);
+      if (!uploaded?.id || (!uploaded.localId && !uploaded.serverOnly) || !uploaded.category) throw new Error(`Image has not been uploaded: ${block.source}`);
       const key = addEntity('MEDIA', 'Immutable', {
-        ...(uploaded.entityKey ? { entity_key: uploaded.entityKey } : {}),
-        media_items: [{ media_id: uploaded.id, local_media_id: uploaded.localId, media_category: uploaded.category }],
+        ...(uploaded.entityKey && !uploaded.serverOnly ? { entity_key: uploaded.entityKey } : {}),
+        media_items: [{ media_id: uploaded.id, ...(!uploaded.serverOnly ? { local_media_id: uploaded.localId } : {}), media_category: uploaded.category }],
       });
       addBlock('atomic', ' ', [], [{ key, offset: 0, length: 1 }]);
     } else {
